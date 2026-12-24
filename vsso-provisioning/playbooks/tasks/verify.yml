@@ -1,0 +1,33 @@
+---
+- name: Read the server back
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
+    connection_info: "{{ vsso_connection }}"
+    spec:
+      nickname: "{{ plan.server.name }}"
+      include_details: true
+  register: final_server
+
+- name: Read the attached volumes back
+  hitachivantara.vspone_block.vsp.hv_vsp_one_volume_facts:
+    connection_info: "{{ vsso_connection }}"
+    spec:
+      nickname: "{{ item.name }}"
+      server_id: "{{ vsso_server_id | int }}"
+  loop: "{{ plan.volumes }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: final_volumes
+
+- name: Compare the array with the plan
+  ansible.builtin.set_fact:
+    vsso_gaps: "{{ plan | vsso_gaps(final_server.ansible_facts.servers, attached) }}"
+  vars:
+    attached: "{{ final_volumes.results | map(attribute='ansible_facts.volumes') | flatten | list }}"
+
+- name: Report the result
+  ansible.builtin.assert:
+    that: vsso_gaps | length == 0
+    fail_msg: "Not finished. {{ vsso_gaps | join('; ') }}. Fix the cause, then run this again with the same plan."
+    success_msg: >-
+      Done and read back from {{ plan.array.name }}: {{ plan.volumes | map(attribute='name') | join(', ') }}
+      in pool {{ plan.pool.pool_id }}, attached to {{ plan.server.name }}.

@@ -1,0 +1,8 @@
+# Real site values and logins never belong in this repository
+inventory.local/
+vault.yml
+plans/
+reports/
+__pycache__/
+.pytest_cache/
+*.pyc

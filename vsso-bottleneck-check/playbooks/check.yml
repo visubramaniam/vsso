@@ -1,0 +1,48 @@
+---
+# Report only. This reads VSP 360 and writes two files. It never contacts an array or a switch.
+- name: Find slow volumes
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Read VSP 360 and check every volume
+      ldev_check:
+        url: "{{ vsp360_url }}"
+        client_id: "{{ vault_vsp360_client_id }}"
+        client_secret: "{{ vault_vsp360_client_secret }}"
+        ca_path: "{{ vsp360_ca_path | default(omit, true) }}"
+        serials: "{{ ldev_arrays }}"
+        limits: "{{ ldev_limits }}"
+      register: ldev_result
+
+    - name: Create the report folder
+      ansible.builtin.file:
+        path: "{{ ldev_report_dir }}"
+        state: directory
+        mode: "0750"
+
+    - name: Save the report
+      ansible.builtin.copy:
+        content: "{{ item.content }}"
+        dest: "{{ ldev_report_dir }}/ldev-check-{{ ldev_result.checked_at | replace(':', '') }}.{{ item.type }}"
+        mode: "0640"
+      loop:
+        - {type: md, content: "{{ ldev_result.report }}"}
+        - {type: json, content: "{{ ldev_result | to_nice_json }}"}
+      loop_control:
+        label: "{{ item.type }}"
+
+    - name: Show the report
+      ansible.builtin.debug:
+        msg: "{{ ldev_result.report.splitlines() }}"
+
+    - name: Pass the result to later workflow steps
+      ansible.builtin.set_stats:
+        data:
+          ldev_check_complete: "{{ ldev_result.complete }}"
+          ldev_check_volumes: "{{ ldev_result.volumes }}"
+
+    # A job that cannot see the arrays must not look healthy.
+    - name: Fail when data was missing or old
+      ansible.builtin.fail:
+        msg: "The check is incomplete: {{ ldev_result.problems | join('; ') }}"
+      when: not ldev_result.complete

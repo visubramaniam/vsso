@@ -1,0 +1,42 @@
+---
+# Selection limits. The request form can override the first four.
+# These are starting values to tune.
+vsso_window_days: 14
+vsso_pool_busy_limit_pct: 50
+vsso_port_transfer_limit_mib_s: 1500
+vsso_paths_per_hba: 2
+
+vsso_mpb_busy_limit_pct: 60
+vsso_pool_used_limit_pct: 80  # counts the new volumes as if they were full
+vsso_port_max_wwns: 64
+vsso_statistic: p95  # average, p95 or peak
+
+# Stale data. "exclude" never places on an array without current load data.
+# "allow" uses such an array only when no array with current data fits, and flags it in the plan.
+vsso_stale_array_action: exclude
+vsso_max_sample_age_minutes: 240
+vsso_min_history_hours: 24  # fewer hours with samples counts as stale; capped at half the window
+vsso_min_coverage_pct: 80  # less of the window than this is flagged in the plan
+
+# Only for a cluster that spans sites: set vsso_site on each array, and vsso_host_site in the request.
+# An array at the host's own site then comes first. "allow" falls back to the other site when nothing
+# local fits, and flags it in the plan. "exclude" never does.
+vsso_remote_site_action: allow
+
+vsso_plan_valid_minutes: 240
+vsso_plan_file: "{{ playbook_dir }}/../plans/vsso-plan.json"
+
+# "false" leaves zoning to someone else. The plan still lists the zones it needs.
+vsso_zoning_enabled: true
+
+vsso_policy:
+  pool_busy_limit_pct: "{{ vsso_pool_busy_limit_pct | float }}"
+  mpb_busy_limit_pct: "{{ vsso_mpb_busy_limit_pct | float }}"
+  pool_used_limit_pct: "{{ vsso_pool_used_limit_pct | float }}"
+  port_transfer_limit_mib_s: "{{ vsso_port_transfer_limit_mib_s | float }}"
+  port_max_wwns: "{{ vsso_port_max_wwns | int }}"
+  paths_per_hba: "{{ vsso_paths_per_hba | int }}"
+  stale_array_action: "{{ vsso_stale_array_action }}"
+  remote_site_action: "{{ vsso_remote_site_action }}"
+  min_coverage_pct: "{{ vsso_min_coverage_pct | float }}"
+  plan_valid_minutes: "{{ vsso_plan_valid_minutes | int }}"

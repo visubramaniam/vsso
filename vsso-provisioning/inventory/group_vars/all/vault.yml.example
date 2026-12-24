@@ -1,0 +1,10 @@
+---
+# Copy to vault.yml, fill in, then run: ansible-vault encrypt inventory/group_vars/all/vault.yml
+vault_vsp360_client_id: ""
+vault_vsp360_client_secret: ""
+vault_vsso_arrays:
+  ARRAY-B85-1: {username: "", password: ""}
+  ARRAY-B85-2: {username: "", password: ""}
+vault_vsso_switches:
+  SWITCH-A1: {username: "", password: ""}
+  SWITCH-B1: {username: "", password: ""}

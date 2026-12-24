@@ -1,0 +1,109 @@
+---
+# These modules report some failures as a comment and still succeed, so verify.yml reads everything back.
+- name: Find the server
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
+    connection_info: "{{ vsso_connection }}"
+    spec:
+      nickname: "{{ plan.server.name }}"
+      include_details: true
+  register: before
+
+- name: Register the server
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server:
+    connection_info: "{{ vsso_connection }}"
+    state: present
+    spec:
+      nickname: "{{ plan.server.name }}"
+      protocol: FC
+      os_type: "{{ plan.server.os_type }}"
+      os_type_options: "{{ plan.server.os_type_options | default(omit, true) }}"
+  when: before.ansible_facts.servers | selectattr('nickname', 'equalto', plan.server.name) | list | length == 0
+
+- name: Read the server
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
+    connection_info: "{{ vsso_connection }}"
+    spec:
+      nickname: "{{ plan.server.name }}"
+      include_details: true
+  register: after
+
+- name: Check that the server exists
+  ansible.builtin.assert:
+    that: matches | length == 1
+    fail_msg: "Server {{ plan.server.name }} was not registered. No volume was created."
+    quiet: true
+  vars:
+    matches: "{{ after.ansible_facts.servers | selectattr('nickname', 'equalto', plan.server.name) | list }}"
+
+- name: Note the server's ID and what it still needs
+  ansible.builtin.set_fact:
+    vsso_server_id: "{{ server.id }}"
+    vsso_new_hbas: "{{ plan.server.hbas | difference(have) }}"
+    vsso_new_paths: >-
+      {%- set out = [] -%}
+      {%- for p in plan.server.new_paths -%}
+      {%- set current = server.paths | default([], true) | selectattr('hba_wwn', 'equalto', p.hba_wwn)
+          | map(attribute='port_ids') | flatten | list -%}
+      {%- set todo = p.port_ids | difference(current) -%}
+      {%- if todo -%}{%- set _ = out.append({'hba_wwn': p.hba_wwn, 'port_ids': todo}) -%}{%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+  vars:
+    server: "{{ after.ansible_facts.servers | selectattr('nickname', 'equalto', plan.server.name) | first }}"
+    have: "{{ server.paths | default([], true) | map(attribute='hba_wwn') | select | map('vsso_wwn') | list }}"
+
+- name: Add the host's WWNs
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server:
+    connection_info: "{{ vsso_connection }}"
+    state: add_hba
+    spec:
+      server_id: "{{ vsso_server_id | int }}"
+      hbas: "{{ vsso_new_hbas | map('vsso_hba') | list }}"
+  when: vsso_new_hbas | length > 0
+
+- name: Add the host's paths
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server:
+    connection_info: "{{ vsso_connection }}"
+    state: add_path
+    spec:
+      server_id: "{{ vsso_server_id | int }}"
+      paths: "{{ vsso_new_paths }}"
+  when: vsso_new_paths | length > 0
+
+# One call per volume, so a second run creates only the ones that are missing.
+- name: Create volumes
+  hitachivantara.vspone_block.vsp.hv_vsp_one_volume:
+    connection_info: "{{ vsso_connection }}"
+    state: present
+    spec:
+      capacity: "{{ item.capacity_gb }}GB"
+      pool_id: "{{ plan.pool.pool_id }}"
+      volume_name:
+        base_name: "{{ item.name }}"
+      capacity_saving: "{{ vsso_capacity_saving | default(omit, true) }}"
+  loop: "{{ vsso_missing }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Read volume IDs and attachments
+  hitachivantara.vspone_block.vsp.hv_vsp_one_volume_facts:
+    connection_info: "{{ vsso_connection }}"
+    spec:
+      nickname: "{{ item.name }}"
+  loop: "{{ plan.volumes }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: current
+
+- name: Attach volumes to the server
+  hitachivantara.vspone_block.vsp.hv_vsp_one_volume:
+    connection_info: "{{ vsso_connection }}"
+    state: attach_server
+    spec:
+      volume_id: "{{ item.id }}"
+      server_ids: ["{{ vsso_server_id | int }}"]
+  loop: >-
+    {{ current.results | map(attribute='ansible_facts.volumes') | flatten
+       | selectattr('nickname', 'in', plan.volumes | map(attribute='name') | list) | list }}
+  loop_control:
+    label: "{{ item.nickname }}"

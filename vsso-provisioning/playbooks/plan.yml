@@ -1,0 +1,169 @@
+---
+# Reads the arrays and VSP 360, chooses a pool and ports, and shows the plan. Changes nothing.
+- name: Check the request
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Read the request
+      ansible.builtin.import_tasks: tasks/request.yml
+
+- name: Read the arrays
+  hosts: vsso_arrays
+  gather_facts: false
+  vars:
+    request: "{{ hostvars['localhost'].vsso_request }}"
+  tasks:
+    - name: Read this array
+      block:
+        - name: Read the array's identity
+          hitachivantara.vspone_block.vsp.hv_storagesystem_facts:
+            connection_info: "{{ vsso_connection }}"
+          register: system
+
+        - name: Stop if the address belongs to a different array
+          ansible.builtin.assert:
+            that: system.ansible_facts.storage_system.serial_number | string == vsso_serial | string
+            fail_msg: >-
+              {{ inventory_hostname }} should be serial {{ vsso_serial }}, but the address answers as
+              {{ system.ansible_facts.storage_system.serial_number }}
+            quiet: true
+
+        - name: Read open systems pools
+          hitachivantara.vspone_block.vsp.hv_storagepool_facts:
+            connection_info: "{{ vsso_connection }}"
+            spec:
+              is_mainframe: false
+          register: pools
+
+        - name: Read ports
+          hitachivantara.vspone_block.vsp.hv_storage_port_facts:
+            connection_info: "{{ vsso_connection }}"
+          register: ports
+
+        - name: Read port link state
+          hitachivantara.vspone_block.vsp.hv_vsp_one_port_facts:
+            connection_info: "{{ vsso_connection }}"
+            spec:
+              protocol: FC
+          register: links
+
+        - name: Read host groups and their WWNs
+          hitachivantara.vspone_block.vsp.hv_hg_facts:
+            connection_info: "{{ vsso_connection }}"
+            spec:
+              query: [wwns]
+              port_ids: "{{ mapped_ports }}"
+          register: host_groups
+          when: mapped_ports | length > 0
+          vars:
+            mapped_ports: >-
+              {{ ports.ansible_facts.port_data | selectattr('port_type', 'equalto', 'FIBRE')
+                 | map(attribute='port_id') | select('in', vsso_port_fabrics) | list }}
+
+        - name: Read servers
+          hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
+            connection_info: "{{ vsso_connection }}"
+            spec:
+              include_details: true
+          register: servers
+
+        - name: Look for volumes that already use the new names
+          hitachivantara.vspone_block.vsp.hv_vsp_one_volume_facts:
+            connection_info: "{{ vsso_connection }}"
+            spec:
+              nickname: "{{ item }}"
+          register: volumes
+          loop: "{{ request.volumes | vsso_volume_names }}"
+
+        - name: Keep what the placement needs
+          ansible.builtin.set_fact:
+            vsso_array:
+              serial: "{{ vsso_serial }}"
+              site: "{{ vsso_site | default('') }}"
+              model: "{{ system.ansible_facts.storage_system.model }}"
+              excluded_pools: "{{ vsso_excluded_pools | default([]) }}"
+              port_fabrics: "{{ vsso_port_fabrics | default({}) }}"
+              port_layout: "{{ vsso_port_layout | default({}) }}"
+              pools: "{{ [pools.ansible_facts.storage_pool] | flatten }}"
+              ports: "{{ ports.ansible_facts.port_data }}"
+              port_links: "{{ [links.ansible_facts.port] | flatten }}"
+              host_groups: "{{ (host_groups.ansible_facts | default({})).hostGroups | default([]) }}"
+              servers: "{{ servers.ansible_facts.servers }}"
+              volume_names: >-
+                {{ volumes.results | map(attribute='ansible_facts.volumes') | flatten
+                   | map(attribute='nickname') | unique | list }}
+      rescue:
+        - name: Leave this array out
+          ansible.builtin.set_fact:
+            vsso_array_error: "{{ ansible_failed_task.name }}: {{ ansible_failed_result.msg | default('failed') }}"
+
+- name: Choose the placement
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Collect the arrays that answered
+      ansible.builtin.set_fact:
+        arrays: "{{ dict(answered | zip(answered | map('extract', hostvars, 'vsso_array'))) }}"
+        unread: "{{ groups['vsso_arrays'] | difference(answered) | sort }}"
+      vars:
+        answered: "{{ groups['vsso_arrays'] | select('in', with_facts) | list }}"
+        with_facts: >-
+          {{ groups['vsso_arrays'] | map('extract', hostvars) | selectattr('vsso_array', 'defined')
+             | map(attribute='inventory_hostname') | list }}
+
+    - name: Show arrays that could not be read
+      ansible.builtin.debug:
+        msg: "{{ item }} is left out. {{ hostvars[item].vsso_array_error | default('It did not answer') }}"
+      loop: "{{ unread }}"
+
+    - name: Stop if no array answered
+      ansible.builtin.assert:
+        that: arrays | length > 0
+        fail_msg: No array could be read, so there is nothing to choose from.
+        quiet: true
+
+    - name: Read load history from VSP 360
+      vsp360_metrics:
+        url: "{{ vsp360_url }}"
+        client_id: "{{ vault_vsp360_client_id }}"
+        client_secret: "{{ vault_vsp360_client_secret }}"
+        ca_path: "{{ vsp360_ca_path | default(omit, true) }}"
+        serials: "{{ arrays.values() | map(attribute='serial') | list }}"
+        window_days: "{{ vsso_window_days | int }}"
+        max_sample_age_minutes: "{{ vsso_max_sample_age_minutes | int }}"
+        min_history_hours: "{{ vsso_min_history_hours | int }}"
+        statistic: "{{ vsso_statistic }}"
+      register: load
+
+    - name: Choose the pool and ports
+      ansible.builtin.set_fact:
+        vsso_plan: "{{ vsso_request | vsso_build_plan(arrays, load.arrays, vsso_policy, unread=unread) }}"
+
+    - name: Show the plan
+      ansible.builtin.debug:
+        msg: "{{ vsso_plan | vsso_plan_text }}"
+
+    - name: Create the plan folder
+      ansible.builtin.file:
+        path: "{{ vsso_plan_file | dirname }}"
+        state: directory
+        mode: "0700"
+
+    - name: Save the plan
+      ansible.builtin.copy:
+        content: "{{ vsso_plan | to_nice_json }}"
+        dest: "{{ vsso_plan_file }}"
+        mode: "0600"
+
+    - name: Hand the plan to the next workflow step
+      ansible.builtin.set_stats:
+        data:
+          vsso_plan: "{{ vsso_plan }}"
+
+    - name: Stop if nothing fits
+      ansible.builtin.assert:
+        that: vsso_plan.ok
+        fail_msg: No pool and ports meet every limit. The plan above gives the reason for each one.
+        quiet: true

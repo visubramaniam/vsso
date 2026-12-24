@@ -1,0 +1,101 @@
+# VSSO smart provisioning
+
+Chooses an array, pool and ports for new volumes, shows the plan, and carries it out only after approval.
+Ansible makes every change. VSP 360 is only read.
+
+The starting cluster is two similar arrays, ARRAY-B85-1 and ARRAY-B85-2, in the same data center. All names, serials and
+addresses in this folder are examples.
+
+**Status:** tested against fake arrays, fake switches and trimmed real VSP 360 replies. It has not been run on a real
+array, switch or Automation Platform.
+
+## How it works
+
+1. `playbooks/plan.yml` reads the arrays and VSP 360 and picks a placement. It changes nothing.
+2. A person reads the plan. It lists the choice, anything to check, and why each other pool and port was passed over.
+3. `playbooks/apply.yml` checks again, then zones the host, registers it, creates the volumes, attaches them and reads
+   everything back. If it stops partway, run it again with the same plan and it finishes only what is missing.
+
+## Selection rules
+
+| Step | Rule |
+|---|---|
+| Pool, leave out | Mainframe or excluded, wrong drive type, over the space limit, busiest parity group or processor over its limit, or stale load data |
+| Pool, choose | Least used once the new volumes are full, then least busy parity group, then least busy processor |
+| Port, leave out | Not a Fibre Channel target, NVMe, link down, LUN security off, no fabric listed, or over the transfer or WWN limit |
+| Port, choose | Fewest WWNs, then spread over controllers and channel boards, then lowest transfer rate |
+
+An array is stale when any of its parity group, processor or port samples is older than 4 hours, or when
+samples cover fewer than 24 hours of the window, as after a collector outage. Gaps are skipped, not read as zero. Stale arrays are not
+used unless `vsso_stale_array_action` is `allow`.
+
+For a cluster that spans sites, set `vsso_site` on each array and `vsso_host_site` in the request. An array at the host's
+site then comes first. Neither is set today.
+
+## Before the first run
+
+1. Install the collections: `ansible-galaxy collection install -r requirements.yml`
+2. Copy `inventory/` to `inventory.local/`, which Git ignores, and make every change below in the copy. In its `hosts.yml`, set the
+   arrays, port maps and switches. Ports without a known fabric are left out and never chosen.
+3. In `group_vars/all/connections.yml`, set the VSP 360 address and the CA files.
+4. Copy `group_vars/all/vault.yml.example` to `vault.yml` beside it, fill it in, and encrypt it with `ansible-vault`. Use a read-only VSP 360 account.
+5. Hitachi's modules send usage data to Hitachi by default. To opt out, run the collection's `accept_user_consent.yml`
+   playbook with its argument set to No.
+6. Review the limits in `group_vars/all/policy.yml`. These are starting values:
+
+| Setting | Value |
+|---|---|
+| Parity group busy limit | 50% |
+| Processor busy limit | 60% |
+| Port transfer limit | 1500 MiB/s |
+| Pool space limit, with the new volumes full | 80% |
+| Paths for each host WWN | 2 |
+| History and statistic | 14 days, 95th percentile |
+
+## Run it
+
+```
+ansible-playbook -i inventory.local/hosts.yml playbooks/plan.yml  -e @request.example.yml --ask-vault-pass
+ansible-playbook -i inventory.local/hosts.yml playbooks/apply.yml -e vsso_approved=true --ask-vault-pass
+```
+
+A plan is valid for 4 hours. An edited plan is refused, which guards against mistakes, not against someone who can
+change these files.
+
+VSP 360 can refuse long windows, so history is read in pieces, one at a time. If it accepts only one hour per query,
+14 days takes about 1,000 queries. Set `vsso_window_days` lower for a first try.
+
+## Automation Platform
+
+Create a project from this repository, a vault credential, and an execution environment with the collections. The `ansible.cfg` at
+the top of the repository lets the jobs find the modules. Keep real inventory values and `vault.yml` out of this repository while it is
+public: put them in a private repository, or enter them in an Automation Platform inventory.
+Then run `aap/setup.yml`. It creates the request form, the plan job, the approval step and the apply job.
+Give requesters access to the workflow only. Anyone who can launch "VSSO apply" directly can skip the approval step.
+
+## Assumptions to confirm
+
+- The switches are Brocade on Fabric OS 9.2. The Ansible modules have not been tried on a real one.
+- Zoning one switch reaches the whole fabric, including linked switches that VSP 360 does not manage. Apply first checks that
+  SWITCH-A1 and SWITCH-B1 each see the other switches listed in the inventory, and stops if not. Run one apply at a time.
+- The active zone configurations are named Fabric-A and Fabric-B. Apply reads the active name from each switch and stops
+  before any change if it differs.
+- Storage and host aliases the fabric already has are found by WWN and reused, whatever their names.
+- Each host WWN gets its own new zone. The existing peer zones are not changed. Set `vsso_zoning_enabled: false` to leave
+  zoning to someone else.
+- Odd CL port numbers belong to controller 1 and even ones to controller 2. `vsso_port_layout` overrides this.
+- The host is either new or already registered as a server on the array under the same name.
+
+## Adding an array later
+
+Move its entry into `vsso_arrays` in `inventory/hosts.yml` and add its login to the vault. ARRAY-B28-1 is already listed under
+`vsso_later_arrays`. Check its load data and port map first.
+
+## Tests
+
+```
+pip install ansible-core pytest pytest-xdist
+VSSO_HITACHI_COLLECTION=/path/to/vspone_block python -m pytest -n 4 tests
+```
+
+The playbook tests keep the option checks from Hitachi's own modules, and replace only the part that calls an array.

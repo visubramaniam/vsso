@@ -1,0 +1,21 @@
+---
+vsp360_url: https://CHANGE_ME
+vsp360_ca_path: ""   # path to the CA file, or empty to use the system store
+
+vsso_storage_ca_cert: ""  # path to the CA file for the arrays
+vsso_storage_validate_cert: true
+# FOS modules take true (checked certificate), "self" (self-signed) or false (http)
+vsso_switch_https: "true"
+
+# Built from vault.yml, so no password is ever stored here.
+vsso_connection:
+  address: "{{ vsso_storage_address }}"
+  username: "{{ vault_vsso_arrays[inventory_hostname].username }}"
+  password: "{{ vault_vsso_arrays[inventory_hostname].password }}"
+  validate_cert: "{{ vsso_storage_validate_cert | bool }}"
+  ca_cert: "{{ vsso_storage_ca_cert | default(omit, true) }}"
+vsso_switch_credential:
+  fos_ip_addr: "{{ vsso_switch_address }}"
+  fos_user_name: "{{ vault_vsso_switches[inventory_hostname].username }}"
+  fos_password: "{{ vault_vsso_switches[inventory_hostname].password }}"
+  https: "{{ vsso_switch_https }}"

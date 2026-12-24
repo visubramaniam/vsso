@@ -1,0 +1,39 @@
+---
+- name: Read zoning
+  brocade.fos.brocade_facts:
+    credential: "{{ vsso_switch_credential }}"
+    vfid: "{{ vsso_switch_vfid }}"
+    gather_subset: [brocade_zoning, brocade_fabric_fabric_switch]
+  register: fos
+  no_log: "{{ vsso_hide_switch_output | default(true) }}"
+
+# Zoning is changed on one switch and has to reach the others. A split fabric would leave them unzoned.
+- name: Check that the fabric holds every expected switch
+  ansible.builtin.assert:
+    that: missing | length == 0
+    fail_msg: >-
+      Nothing was changed. {{ inventory_hostname }} does not see {{ missing | join(', ') }} in its fabric, so new zones
+      might not reach every switch.
+    quiet: true
+  vars:
+    members: "{{ [fos.ansible_facts.brocade_fabric_fabric_switch | default([], true)] | flatten }}"
+    seen: "{{ (members | map(attribute='ip_address', default='') | list + members | map(attribute='name', default='') | list) | map('lower') | list }}"
+    missing: "{{ vsso_fabric_switches | map('lower') | difference(seen) | sort }}"
+
+# Enabling a configuration replaces the active one for the whole fabric, so it must already be the active one.
+- name: Check that the zone configuration in the inventory is the active one
+  ansible.builtin.assert:
+    that: active == vsso_zone_cfg
+    fail_msg: >-
+      Nothing was changed on {{ inventory_hostname }}. The active zone configuration is '{{ active }}', but the
+      inventory says '{{ vsso_zone_cfg }}'. Enabling the wrong one would replace zoning for the whole fabric.
+    quiet: true
+  vars:
+    active: "{{ fos.ansible_facts.brocade_zoning.effective_configuration.cfg_name | default('none') }}"
+
+# Stops here if a planned name is already used for something else.
+- name: Reuse aliases the fabric already has for these WWNs
+  ansible.builtin.set_fact:
+    vsso_zones: "{{ plan.zones[vsso_fabric] | vsso_reuse_aliases([defined] | flatten) }}"
+  vars:
+    defined: "{{ fos.ansible_facts.brocade_zoning.defined_configuration.alias | default([], true) }}"

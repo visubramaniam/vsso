@@ -1,0 +1,21 @@
+---
+vsp360_url: https://CHANGE_ME
+vsp360_ca_path: ""  # path to the CA file, or empty to use the system store
+ldev_arrays: ["50001", "50002"]  # ARRAY-B85-1 and ARRAY-B85-2
+ldev_report_dir: "{{ playbook_dir }}/../reports"
+
+# Starting values, not agreed limits. Tune them after the first two weeks of reports.
+ldev_response_limit_ms: 3
+ldev_limits:
+  response_ms: "{{ ldev_response_limit_ms }}"
+  min_iops: 10                # quieter samples are ignored
+  slow_samples_per_hour: 6    # of the hour's 12 samples
+  min_samples_per_hour: 10    # fewer means unknown
+  slow_hours: 3               # earlier hours that must also be slow, of 23
+  min_known_hours: 19         # earlier hours that must have data, of 23
+  max_sample_age_minutes: 45  # older data makes the whole array unknown
+  baseline_days: 14           # shown for comparison only
+  mpb_pct: 60
+  parity_group_pct: 50
+  write_pending_pct: 30
+  port_pct: 40

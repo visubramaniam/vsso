@@ -1,0 +1,51 @@
+---
+- name: Read the array's identity
+  hitachivantara.vspone_block.vsp.hv_storagesystem_facts:
+    connection_info: "{{ vsso_connection }}"
+  register: system
+
+- name: Read the pool
+  hitachivantara.vspone_block.vsp.hv_storagepool_facts:
+    connection_info: "{{ vsso_connection }}"
+    spec:
+      pool_id: "{{ plan.pool.pool_id }}"
+  register: pools
+
+- name: Look for the volumes
+  hitachivantara.vspone_block.vsp.hv_vsp_one_volume_facts:
+    connection_info: "{{ vsso_connection }}"
+    spec:
+      nickname: "{{ item.name }}"
+  loop: "{{ plan.volumes }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: found
+
+- name: Work out what is left to create
+  ansible.builtin.set_fact:
+    vsso_existing: "{{ existing }}"
+    vsso_missing: "{{ plan.volumes | rejectattr('name', 'in', existing | map(attribute='nickname') | list) | list }}"
+  vars:
+    existing: >-
+      {{ found.results | map(attribute='ansible_facts.volumes') | flatten
+         | selectattr('nickname', 'in', plan.volumes | map(attribute='name') | list) | list }}
+
+- name: Check that the array still matches the plan
+  ansible.builtin.assert:
+    that:
+      - system.ansible_facts.storage_system.serial_number | string == plan.array.serial
+      - pool.pool_status in ['NORMAL', 'POLN']
+      - >-
+        100 * (pool.total_pool_capacity_mb - pool.available_volume_capacity_mb + new_mib) / pool.total_pool_capacity_mb
+        <= vsso_policy.pool_used_limit_pct | float
+      - vsso_existing | map(attribute='nickname') | unique | length == vsso_existing | length
+      - vsso_existing | rejectattr('pool_id', 'equalto', plan.pool.pool_id) | list | length == 0
+      - vsso_existing | rejectattr('total_capacity_in_mb', 'equalto', wanted_mib) | list | length == 0
+    fail_msg: >-
+      Nothing was changed. The array differs from the plan: check its serial number, the pool's status and free space,
+      and whether other volumes now use the planned names. Then make a new plan.
+    quiet: true
+  vars:
+    pool: "{{ [pools.ansible_facts.storage_pool] | flatten | selectattr('pool_id', 'equalto', plan.pool.pool_id) | first }}"
+    wanted_mib: "{{ plan.request.volumes.capacity_gb * 1024 }}"
+    new_mib: "{{ vsso_missing | length * plan.request.volumes.capacity_gb * 1024 }}"

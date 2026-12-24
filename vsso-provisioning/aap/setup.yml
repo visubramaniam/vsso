@@ -1,0 +1,65 @@
+---
+# Creates the job templates, the request form and the approval step in Automation Platform.
+# Run once, with CONTROLLER_HOST and CONTROLLER_OAUTH_TOKEN set in the environment.
+# The project, inventory and vault credential named below must exist first. See the README.
+- name: Set up VSSO smart provisioning in Automation Platform
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    aap_organization: Default
+    aap_project: VSSO provisioning
+    aap_inventory: VSSO
+    aap_vault_credential: VSSO vault
+    aap_execution_environment: VSSO  # must hold the collections in requirements.yml
+    aap_approval_timeout_seconds: 14400  # the same 4 hours a plan stays valid
+  tasks:
+    - name: Create the job templates
+      awx.awx.job_template:
+        name: "{{ item.name }}"
+        organization: "{{ aap_organization }}"
+        project: "{{ aap_project }}"
+        inventory: "{{ aap_inventory }}"
+        execution_environment: "{{ aap_execution_environment }}"
+        credentials: ["{{ aap_vault_credential }}"]
+        playbook: "{{ item.playbook }}"
+        ask_variables_on_launch: true
+      loop:
+        - {name: VSSO plan, playbook: vsso-provisioning/playbooks/plan.yml}
+        - {name: VSSO apply, playbook: vsso-provisioning/playbooks/apply.yml}
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create the workflow
+      awx.awx.workflow_job_template:
+        name: VSSO smart provisioning
+        description: Plan, approve, then zone, create and attach volumes
+        organization: "{{ aap_organization }}"
+        inventory: "{{ aap_inventory }}"
+        ask_variables_on_launch: false  # requesters can only fill in the form
+        allow_simultaneous: false  # two plans at once could choose the same free space
+        survey_enabled: true
+        survey_spec: "{{ lookup('ansible.builtin.file', 'survey.json') | from_json }}"
+        workflow_nodes:
+          - identifier: plan
+            unified_job_template:
+              name: VSSO plan
+              type: job_template
+              organization: {name: "{{ aap_organization }}"}
+            related:
+              success_nodes: [{identifier: approve}]
+          - identifier: approve
+            unified_job_template:
+              name: Approve the VSSO plan
+              description: Read "Show the plan" in the VSSO plan job, then approve or deny.
+              type: workflow_approval
+              timeout: "{{ aap_approval_timeout_seconds }}"
+            related:
+              success_nodes: [{identifier: apply}]
+          - identifier: apply
+            unified_job_template:
+              name: VSSO apply
+              type: job_template
+              organization: {name: "{{ aap_organization }}"}
+            extra_data:
+              vsso_approved: true

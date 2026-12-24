@@ -1,0 +1,4 @@
+*.pyc
+__pycache__/
+inventory/group_vars/all/vault.yml
+plans/

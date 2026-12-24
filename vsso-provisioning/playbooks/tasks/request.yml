@@ -1,0 +1,34 @@
+---
+- name: Build the request from the form fields
+  ansible.builtin.set_fact:
+    vsso_request:
+      host:
+        name: "{{ vsso_host_name | default('') | string | trim }}"
+        site: "{{ vsso_host_site | default('') | string | trim }}"
+        os_type: "{{ vsso_host_os | default('') }}"
+        os_type_options: "{{ vsso_host_os_options | default([]) }}"
+        hbas: "{{ hbas }}"
+      volumes:
+        base_name: "{{ vsso_volume_base_name | default('') | string | trim }}"
+        start_number: "{{ vsso_volume_start_number | default(1) | int }}"
+        digits: 3
+        count: "{{ vsso_volume_count | default(0) | int }}"
+        capacity_gb: "{{ vsso_volume_capacity_gb | default(0) | int }}"
+      drive_type: "{{ vsso_drive_type | default('any', true) }}"
+  vars:
+    # One "WWN fabric" pair per line.
+    hbas: >-
+      {%- set out = [] -%}
+      {%- for line in (vsso_host_hbas | default('')).splitlines() if line.strip() -%}
+      {%- set parts = line.split() -%}
+      {%- set _ = out.append({'wwn': parts[0], 'fabric': parts[1] | default('')}) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Check the request
+  ansible.builtin.assert:
+    that: problems | length == 0
+    fail_msg: "{{ problems | join('; ') }}"
+    quiet: true
+  vars:
+    problems: "{{ vsso_request | vsso_check_request }}"

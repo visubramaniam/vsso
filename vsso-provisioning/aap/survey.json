@@ -1,0 +1,134 @@
+{
+  "name": "",
+  "description": "",
+  "spec": [
+    {
+      "question_name": "Host name",
+      "question_description": "Letters, digits, - and _",
+      "required": true,
+      "type": "text",
+      "variable": "vsso_host_name",
+      "min": 0,
+      "max": 32,
+      "default": "",
+      "choices": ""
+    },
+    {
+      "question_name": "Host operating system",
+      "question_description": "",
+      "required": true,
+      "type": "multiplechoice",
+      "variable": "vsso_host_os",
+      "min": 0,
+      "max": 1024,
+      "default": "VMware",
+      "choices": [
+        "Linux",
+        "HP-UX",
+        "Solaris",
+        "AIX",
+        "VMware",
+        "Windows"
+      ]
+    },
+    {
+      "question_name": "Host WWNs and fabrics",
+      "question_description": "One per line, for example: 10:00:00:00:00:00:00:01 Fabric-A",
+      "required": true,
+      "type": "textarea",
+      "variable": "vsso_host_hbas",
+      "min": 0,
+      "max": 4096,
+      "default": "",
+      "choices": ""
+    },
+    {
+      "question_name": "Volume name",
+      "question_description": "A three digit number is added to it",
+      "required": true,
+      "type": "text",
+      "variable": "vsso_volume_base_name",
+      "min": 0,
+      "max": 29,
+      "default": "",
+      "choices": ""
+    },
+    {
+      "question_name": "First volume number",
+      "question_description": "",
+      "required": true,
+      "type": "integer",
+      "variable": "vsso_volume_start_number",
+      "min": 0,
+      "max": 999,
+      "default": 1,
+      "choices": ""
+    },
+    {
+      "question_name": "Number of volumes",
+      "question_description": "",
+      "required": true,
+      "type": "integer",
+      "variable": "vsso_volume_count",
+      "min": 1,
+      "max": 100,
+      "default": 1,
+      "choices": ""
+    },
+    {
+      "question_name": "Size of each volume (GB)",
+      "question_description": "",
+      "required": true,
+      "type": "integer",
+      "variable": "vsso_volume_capacity_gb",
+      "min": 1,
+      "max": 262144,
+      "default": 100,
+      "choices": ""
+    },
+    {
+      "question_name": "Drive type",
+      "question_description": "\"any\", or part of the drive type name, such as SSD",
+      "required": true,
+      "type": "text",
+      "variable": "vsso_drive_type",
+      "min": 0,
+      "max": 32,
+      "default": "any",
+      "choices": ""
+    },
+    {
+      "question_name": "Pool busy limit (%)",
+      "question_description": "Skip pools whose busiest parity group is over this",
+      "required": true,
+      "type": "integer",
+      "variable": "vsso_pool_busy_limit_pct",
+      "min": 1,
+      "max": 100,
+      "default": 50,
+      "choices": ""
+    },
+    {
+      "question_name": "Port transfer limit (MiB/s)",
+      "question_description": "Skip ports over this",
+      "required": true,
+      "type": "integer",
+      "variable": "vsso_port_transfer_limit_mib_s",
+      "min": 1,
+      "max": 100000,
+      "default": 1500,
+      "choices": ""
+    },
+    {
+      "question_name": "Days of load history",
+      "question_description": "",
+      "required": true,
+      "type": "integer",
+      "variable": "vsso_window_days",
+      "min": 1,
+      "max": 90,
+      "default": 14,
+      "choices": ""
+    }
+  ]
+}

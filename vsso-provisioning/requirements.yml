@@ -1,0 +1,7 @@
+---
+collections:
+  - name: hitachivantara.vspone_block
+    version: "4.9.2"
+  - name: brocade.fos
+  # Only needed to run aap/setup.yml. On Red Hat AAP, ansible.controller is the certified equivalent.
+  - name: awx.awx

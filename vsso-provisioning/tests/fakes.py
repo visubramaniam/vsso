@@ -1,0 +1,254 @@
+"""Stand-ins for the arrays, the switches and VSP 360. Nothing here reaches a real system.
+
+The array modules keep Hitachi's own argument checks: a copy of the real collection is made, and only
+the part that would call the array is replaced. A wrong option name in a playbook therefore still fails.
+"""
+import json
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import threading
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
+
+TIME = "%Y%m%d_%H%M%S"
+
+ARRAY_MODULES = {
+    "hv_storagesystem_facts": ("VSPStorageSystemArguments", "storage_system_fact"),
+    "hv_storagepool_facts": ("VSPStoragePoolArguments", "storage_pool_fact"),
+    "hv_storage_port_facts": ("VSPStoragePortArguments", "storage_port_fact"),
+    "hv_vsp_one_port_facts": ("VSPOnePortArguments", "get_vsp_one_port_facts_args"),
+    "hv_hg_facts": ("VSPHostGroupArguments", "host_group_facts"),
+    "hv_vsp_one_server_facts": ("VSPOneServerArguments", "get_vsp_one_server_facts_args"),
+    "hv_vsp_one_volume_facts": ("VSPVolumeSimpleAPIArguments", "get_volume_simple_api_facts_args"),
+    "hv_vsp_one_server": ("VSPOneServerArguments", "get_vsp_one_server_args"),
+    "hv_vsp_one_volume": ("VSPVolumeSimpleAPIArguments", "get_volume_simple_api_args"),
+}
+STUB = '''#!/usr/bin/python
+from ansible.module_utils.basic import AnsibleModule
+from ansible_collections.hitachivantara.vspone_block.plugins.module_utils.common.vsp_utils import %(cls)s
+from ansible_collections.hitachivantara.vspone_block.plugins.module_utils.vsso_fake import run
+module = AnsibleModule(argument_spec=%(cls)s().%(method)s(), supports_check_mode=False)
+run(module, "%(name)s")
+'''
+ARRAY_LOGIC = r'''
+import json, os
+
+def run(module, name):
+    path = os.environ["VSSO_FAKE_STATE"]
+    with open(path) as f:
+        state = json.load(f)
+    conn, spec = module.params["connection_info"], module.params.get("spec") or {}
+    if not conn["validate_cert"]:
+        module.fail_json(msg="validate_cert must stay on")
+    array = state["arrays"].get(conn["address"])
+    if array is None:
+        module.fail_json(msg="cannot reach " + conn["address"])
+    servers, volumes, changed, comments = array["servers"], array["volumes"], False, []
+
+    def facts(**data):
+        module.exit_json(changed=False, ansible_facts=data)
+
+    if name == "hv_storagesystem_facts":
+        facts(storage_system={"serial_number": array["serial"], "model": array["model"]})
+    if name == "hv_storagepool_facts":
+        facts(storage_pool=[p for p in array["pools"] if spec.get("pool_id") in (None, p["pool_id"])])
+    if name == "hv_storage_port_facts":
+        facts(port_data=array["ports"])
+    if name == "hv_vsp_one_port_facts":
+        facts(port=[{"id": p["port_id"], "actual_port_speed": "NUMBER_32"} for p in array["ports"]])
+    if name == "hv_hg_facts":
+        facts(hostGroups=[g for g in array["host_groups"] if g["port_id"] in spec["port_ids"]])
+    if name == "hv_vsp_one_server_facts":
+        facts(servers=[s for s in servers if spec.get("nickname") in (None, s["nickname"])])
+    if name == "hv_vsp_one_volume_facts":
+        found = [v for v in volumes if spec.get("nickname") in (None, v["nickname"])]
+        if spec.get("server_id") is not None:
+            found = [v for v in found if spec["server_id"] in v["servers"]]
+        facts(volumes=found, comments=[])
+
+    state["calls"].append([name, module.params["state"], spec.get("nickname") or (spec.get("volume_name") or {}).get("base_name")])
+    fail = state.get("fail") or []
+    if name == "hv_vsp_one_server":
+        if module.params["state"] == "present":
+            servers.append({"id": len(servers) + 1, "nickname": spec["nickname"], "protocol": spec["protocol"],
+                            "os_type": spec["os_type"], "paths": []})
+        else:
+            server = [s for s in servers if s["id"] == spec["server_id"]][0]
+            if module.params["state"] == "add_hba":
+                server["paths"] += [{"hba_wwn": h["hba_wwn"], "port_ids": []} for h in spec["hbas"]]
+            elif "path" in fail:
+                comments.append("Failed to add path")
+            else:
+                for new in spec["paths"]:
+                    [p for p in server["paths"] if p["hba_wwn"] == new["hba_wwn"]][0]["port_ids"] += new["port_ids"]
+        changed = not comments
+    if name == "hv_vsp_one_volume":
+        if module.params["state"] == "present":
+            if fail and fail[0] == "volume2" and any(c[1] == "present" and c[0] == name for c in state["calls"][:-1]):
+                state["fail"] = []
+                with open(path, "w") as f:
+                    json.dump(state, f)
+                module.fail_json(msg="the array lost its connection")
+            assert spec["capacity"].endswith("GB")
+            volumes.append({"id": 100 + len(volumes), "nickname": spec["volume_name"]["base_name"], "pool_id": spec["pool_id"],
+                            "total_capacity_in_mb": int(spec["capacity"][:-2]) * 1024, "servers": []})
+            changed = True
+        elif "attach" in fail:
+            comments.append("Failed to attach server")  # the real module also succeeds here
+        else:
+            volume = [v for v in volumes if v["id"] == int(spec["volume_id"])][0]
+            for server_id in spec["server_ids"]:
+                if server_id not in volume["servers"]:
+                    volume["servers"].append(server_id)
+                    changed = True
+    with open(path, "w") as f:
+        json.dump(state, f)
+    module.exit_json(changed=changed, comments=comments)
+'''
+SWITCH = r'''#!/usr/bin/python
+import json, os
+from ansible.module_utils.basic import AnsibleModule
+NAME = "%(name)s"
+credential = dict(type="dict", required=True, options=dict(
+    fos_ip_addr=dict(type="str", required=True), fos_user_name=dict(type="str", required=True),
+    fos_password=dict(type="str", required=True, no_log=True), https=dict(type="str", required=True)))
+common = dict(credential=credential, vfid=dict(type="int"), throttle=dict(type="int"), timeout=dict(type="int"))
+item = dict(type="list", elements="dict")
+flags = dict(members_add_only=dict(type="bool"), members_remove_only=dict(type="bool"))
+specs = {"brocade_facts": dict(gather_subset=dict(type="list")),
+         "brocade_zoning_alias": dict(flags, aliases=item, aliases_to_delete=item),
+         "brocade_zoning_zone": dict(flags, zones=item, zones_to_delete=item),
+         "brocade_zoning_cfg": dict(flags, cfgs=item, cfgs_to_delete=item, active_cfg=dict(type="str"))}
+module = AnsibleModule(argument_spec=dict(common, **specs[NAME]))
+path = os.environ["VSSO_FAKE_STATE"]
+with open(path) as f:
+    state = json.load(f)
+switch = state["switches"][module.params["credential"]["fos_ip_addr"]]
+if NAME == "brocade_facts":
+    module.exit_json(changed=False, ansible_facts={"brocade_fabric_fabric_switch": [{"name": "10:00:00:00:00:00:00:AA", "domain_id": 1, "ip_address": m} for m in switch["fabric"]], "brocade_zoning": {
+        "effective_configuration": {"cfg_name": switch["active"]},
+        "defined_configuration": {"alias": [{"alias_name": k, "member_entry": {"alias_entry_name": v}} for k, v in switch["aliases"].items()]}}})
+key = {"brocade_zoning_alias": "aliases", "brocade_zoning_zone": "zones", "brocade_zoning_cfg": "cfgs"}[NAME]
+assert module.params["members_add_only"], "existing members would be removed"
+changed = False
+for entry in module.params[key]:
+    members = switch[key].setdefault(entry["name"], [])
+    for member in entry["members"]:
+        if member not in members:
+            members.append(member)
+            changed = True
+if NAME == "brocade_zoning_cfg":
+    switch["active"] = module.params["active_cfg"]
+if changed:
+    state["calls"].append([NAME, module.params["credential"]["fos_ip_addr"], None])
+    with open(path, "w") as f:
+        json.dump(state, f)
+module.exit_json(changed=changed)
+'''
+
+
+def make_collections(real, target):
+    """Copy the real Hitachi collection, then replace the parts that would reach an array."""
+    base = os.path.join(target, "ansible_collections")
+    hitachi = os.path.join(base, "hitachivantara", "vspone_block")
+    os.makedirs(os.path.join(hitachi, "plugins", "modules", "vsp"))
+    shutil.copytree(os.path.join(real, "plugins", "module_utils"), os.path.join(hitachi, "plugins", "module_utils"))
+    for item in ("galaxy.yml", "MANIFEST.json"):
+        if os.path.exists(os.path.join(real, item)):
+            shutil.copy(os.path.join(real, item), hitachi)
+    with open(os.path.join(hitachi, "plugins", "module_utils", "vsso_fake.py"), "w") as f:
+        f.write(ARRAY_LOGIC)
+    for name, (cls, method) in ARRAY_MODULES.items():
+        with open(os.path.join(hitachi, "plugins", "modules", "vsp", name + ".py"), "w") as f:
+            f.write(STUB % {"cls": cls, "method": method, "name": name})
+    brocade = os.path.join(base, "brocade", "fos", "plugins", "modules")
+    os.makedirs(brocade)
+    for name in ("brocade_facts", "brocade_zoning_alias", "brocade_zoning_zone", "brocade_zoning_cfg"):
+        with open(os.path.join(brocade, name + ".py"), "w") as f:
+            f.write(SWITCH % {"name": name})
+
+
+class FakeVsp360(object):
+    """An HTTPS server that answers like VSP 360 Analytics, including its awkward habits."""
+
+    def __init__(self, folder, loads, nested=True, max_hours=1):
+        self.loads, self.nested, self.max_hours = loads, nested, max_hours
+        self.queries, self.logins, self.expire_once = [], 0, False
+        self.cert = os.path.join(folder, "cert.pem")
+        key = os.path.join(folder, "key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", key, "-out",
+                        self.cert, "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+                       check=True, capture_output=True)
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, body):
+                raw = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                if self.path.endswith("/auth/token"):
+                    outer.logins += 1
+                    good = parse_qs(raw).get("client_secret") == ["s3cret"]
+                    return self.reply(200 if good else 401, {"access_token": "t%d" % outer.logins, "expires_in": 300})
+                if outer.expire_once and outer.logins == 1 and len(outer.queries) > 3:
+                    return self.reply(401, {})
+                if self.headers["Authorization"] != "Bearer t%d" % outer.logins:
+                    return self.reply(401, {})
+                assert parse_qs(urlparse(self.path).query)["action"] == ["query"]
+                self.reply(*outer.answer(json.loads(raw)))
+
+        self.server = HTTPServer(("localhost", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, key)
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.url = "https://localhost:%d" % self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def answer(self, body):
+        self.queries.append(body)
+        assert body["utcOffset"] == "UTC+00:00"
+        start, end = (datetime.strptime(body[k], TIME).replace(tzinfo=timezone.utc) for k in ("startTime", "endTime"))
+        kind = re.search(r"/(raid\w+)\[", body["query"]).group(1)
+        metric = re.search(r"@(\w+) rx", body["query"])
+        if metric and end - start > timedelta(hours=self.max_hours):
+            return 500, {"error": "out of memory"}
+        result = []
+        for serial, load in self.loads.items():
+            if serial not in body["query"]:
+                continue
+            items = []
+            for ident, info in load.get(kind, {}).items():
+                item = {"signature": "%s#%s-%s" % (kind, serial, ident), "name": ident}
+                if metric:
+                    newest = datetime.now(timezone.utc) - timedelta(minutes=load.get("age_minutes", 30))
+                    item["Display name"] = self.segments(start, min(end, newest), info)
+                else:
+                    item.update({k: {"type": "scalar", "data": v} for k, v in info.items()})
+                items.append(item)
+            result += [{"signature": "raidStorage#" + serial, "related": items}] if self.nested else items
+        return 200, {"result": result, "status": {"completed": True, "hasErrors": False}}
+
+    @staticmethod
+    def segments(start, end, info):
+        """Five minute samples, with one segment per UTC day."""
+        out, when = [], start
+        while when < end:
+            midnight = (when + timedelta(days=1)).replace(hour=0, minute=0, second=0)
+            count = -(-int((min(end, midnight) - when).total_seconds()) // 300)
+            out.append({"type": "timeseries", "interval": 300, "start": when.strftime(TIME),
+                        "data": [None if i % 7 == 6 else info["value"] for i in range(count)]})
+            when = midnight
+        return out

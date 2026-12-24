@@ -1,0 +1,88 @@
+---
+# Carries out an approved plan: zone, register the host, create volumes, attach, read back.
+# Safe to run again with the same plan: finished steps are recognised and skipped.
+- name: Check the plan
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Require approval
+      ansible.builtin.assert:
+        that: vsso_approved | default(false) | bool
+        fail_msg: Nothing was changed. Review the plan, then run again with -e vsso_approved=true.
+        quiet: true
+
+    - name: Load the plan
+      ansible.builtin.set_fact:
+        plan: "{{ vsso_plan | default(lookup('ansible.builtin.file', vsso_plan_file) | from_json, true) }}"
+
+    - name: Check that the plan is unchanged and current
+      ansible.builtin.assert:
+        that: problems | length == 0
+        fail_msg: "Nothing was changed: {{ problems | join('; ') }}"
+        quiet: true
+      vars:
+        problems: "{{ plan | vsso_check_plan }}"
+
+    - name: Check that each fabric in the plan has exactly one switch
+      ansible.builtin.assert:
+        that: >-
+          groups['vsso_switches'] | default([]) | map('extract', hostvars, 'vsso_fabric')
+          | select('equalto', item) | length == 1
+        fail_msg: "Nothing was changed: the inventory needs exactly one switch for {{ item }}"
+        quiet: true
+      loop: "{{ plan.zones.keys() | list }}"
+      when: vsso_zoning_enabled | bool
+
+    - name: Select the array and switches in the plan
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: "{{ 'vsso_target_array' if item == plan.array.name else 'vsso_target_switches' }}"
+      loop: "{{ [plan.array.name] + (switches if vsso_zoning_enabled | bool else []) }}"
+      changed_when: false
+      vars:
+        switches: >-
+          {{ groups['vsso_switches'] | default([]) | map('extract', hostvars)
+             | selectattr('vsso_fabric', 'in', plan.zones.keys() | list) | map(attribute='inventory_hostname') | list }}
+
+- name: Check that the array still matches the plan
+  hosts: vsso_target_array
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    plan: "{{ hostvars['localhost'].plan }}"
+  tasks:
+    - name: Check the array
+      ansible.builtin.import_tasks: tasks/precheck_array.yml
+
+- name: Check that the switches are ready
+  hosts: vsso_target_switches
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    plan: "{{ hostvars['localhost'].plan }}"
+  tasks:
+    - name: Check the switch
+      ansible.builtin.import_tasks: tasks/precheck_switch.yml
+
+- name: Zone the host
+  hosts: vsso_target_switches
+  gather_facts: false
+  any_errors_fatal: true
+  serial: 1  # one fabric at a time, so a mistake cannot reach both
+  vars:
+    plan: "{{ hostvars['localhost'].plan }}"
+  tasks:
+    - name: Create the zones
+      ansible.builtin.import_tasks: tasks/zone.yml
+
+- name: Provision the array
+  hosts: vsso_target_array
+  gather_facts: false
+  vars:
+    plan: "{{ hostvars['localhost'].plan }}"
+  tasks:
+    - name: Register the host, then create and attach volumes
+      ansible.builtin.import_tasks: tasks/provision.yml
+    - name: Read everything back
+      ansible.builtin.import_tasks: tasks/verify.yml

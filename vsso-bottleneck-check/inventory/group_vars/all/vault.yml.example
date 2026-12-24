@@ -1,0 +1,4 @@
+---
+# Copy to vault.yml, fill in, then run: ansible-vault encrypt inventory/group_vars/all/vault.yml
+vault_vsp360_client_id: ""
+vault_vsp360_client_secret: ""

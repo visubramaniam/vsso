@@ -1,0 +1,37 @@
+---
+- name: Create the aliases that are missing
+  brocade.fos.brocade_zoning_alias:
+    credential: "{{ vsso_switch_credential }}"
+    vfid: "{{ vsso_switch_vfid }}"
+    members_add_only: true
+    aliases: >-
+      {%- set out = [] -%}
+      {%- for a in new_aliases -%}
+      {%- set _ = out.append({'name': a.name, 'members': [a.wwn]}) -%}
+      {%- endfor -%}
+      {{ out }}
+  when: new_aliases | length > 0
+  vars:
+    new_aliases: "{{ vsso_zones | map(attribute='aliases') | flatten | rejectattr('exists') | unique | list }}"
+
+- name: Create zones
+  brocade.fos.brocade_zoning_zone:
+    credential: "{{ vsso_switch_credential }}"
+    vfid: "{{ vsso_switch_vfid }}"
+    members_add_only: true
+    zones: >-
+      {%- set out = [] -%}
+      {%- for z in vsso_zones -%}
+      {%- set _ = out.append({'name': z.name, 'members': z.aliases | map(attribute='name') | list}) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Add the zones to the active configuration
+  brocade.fos.brocade_zoning_cfg:
+    credential: "{{ vsso_switch_credential }}"
+    vfid: "{{ vsso_switch_vfid }}"
+    members_add_only: true
+    cfgs:
+      - name: "{{ vsso_zone_cfg }}"
+        members: "{{ vsso_zones | map(attribute='name') | list }}"
+    active_cfg: "{{ vsso_zone_cfg }}"
