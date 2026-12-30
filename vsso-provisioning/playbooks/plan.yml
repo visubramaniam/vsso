@@ -52,7 +52,7 @@
           hitachivantara.vspone_block.vsp.hv_hg_facts:
             connection_info: "{{ vsso_connection }}"
             spec:
-              query: [wwns]
+              query: "{{ ['wwns', 'ldevs'] if vsso_port_balance == 'volumes' else ['wwns'] }}"
               port_ids: "{{ mapped_ports }}"
           register: host_groups
           when: mapped_ports | length > 0
@@ -67,6 +67,17 @@
             spec:
               include_details: true
           register: servers
+
+        - name: Read the host's volumes
+          hitachivantara.vspone_block.vsp.hv_vsp_one_volume_facts:
+            connection_info: "{{ vsso_connection }}"
+            spec:
+              server_id: "{{ item.id }}"
+          register: host_volumes
+          loop: "{{ servers.ansible_facts.servers | selectattr('nickname', 'equalto', request.host.name) | list }}"
+          loop_control:
+            label: "{{ item.nickname }}"
+          when: vsso_keep_host_together | bool
 
         - name: Look for volumes that already use the new names
           hitachivantara.vspone_block.vsp.hv_vsp_one_volume_facts:
@@ -90,6 +101,9 @@
               port_links: "{{ [links.ansible_facts.port] | flatten }}"
               host_groups: "{{ (host_groups.ansible_facts | default({})).hostGroups | default([]) }}"
               servers: "{{ servers.ansible_facts.servers }}"
+              host_pools: >-
+                {{ host_volumes.results | selectattr('ansible_facts', 'defined') | map(attribute='ansible_facts.volumes')
+                   | flatten | selectattr('pool_id', 'defined') | map(attribute='pool_id') | select('number') | unique | sort }}
               volume_names: >-
                 {{ volumes.results | map(attribute='ansible_facts.volumes') | flatten
                    | map(attribute='nickname') | unique | list }}

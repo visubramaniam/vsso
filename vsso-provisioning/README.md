@@ -20,10 +20,18 @@ array, switch or Automation Platform.
 
 | Step | Rule |
 |---|---|
-| Pool, leave out | Mainframe or excluded, wrong drive type, over the space limit, busiest parity group or processor over its limit, or stale load data |
-| Pool, choose | Least used once the new volumes are full, then least busy parity group, then least busy processor |
+| Pool, leave out | Mainframe or excluded, wrong drive type, over the space limit, over the pool's own subscription limit, busiest parity group or processor over its limit, or stale load data |
+| Pool, choose | The pool that already holds all of the host's volumes, then least used once the new volumes are full, then least busy parity group, then least busy processor |
 | Port, leave out | Not a Fibre Channel target, NVMe, link down, LUN security off, no fabric listed, or over the transfer or WWN limit |
-| Port, choose | Fewest WWNs, then spread over controllers and channel boards, then lowest transfer rate |
+| Port, choose | Not already used by another WWN of the same host, then fewest WWNs, then spread over controllers and channel boards, then lowest transfer rate |
+
+Three settings in `inventory/group_vars/all/policy.yml` change how pools and ports are ranked:
+
+- `vsso_keep_host_together` (on): when all of a host's volumes are in one pool, new ones go there too. The limits still
+  apply. If that pool fails one, the next best is chosen and the plan says why. A host with volumes in several pools gets
+  no preference, and the plan flags it. An array that could not be read is not counted.
+- `vsso_rank_processor_first` (off): ranks pools by their array's busiest processor before pool use.
+- `vsso_port_balance` (`hosts`): `volumes` prefers ports with the fewest LUNs instead of the fewest WWNs.
 
 An array is stale when any of its parity group, processor or port samples is older than 4 hours, or when
 samples cover fewer than 24 hours of the window, as after a collector outage. Gaps are skipped, not read as zero. Stale arrays are not

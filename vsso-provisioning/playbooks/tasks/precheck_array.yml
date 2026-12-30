@@ -38,11 +38,12 @@
       - >-
         100 * (pool.total_pool_capacity_mb - pool.available_volume_capacity_mb + new_mib) / pool.total_pool_capacity_mb
         <= vsso_policy.pool_used_limit_pct | float
+      - pool | vsso_subscription_ok(new_mib | int)
       - vsso_existing | map(attribute='nickname') | unique | length == vsso_existing | length
       - vsso_existing | rejectattr('pool_id', 'equalto', plan.pool.pool_id) | list | length == 0
       - vsso_existing | rejectattr('total_capacity_in_mb', 'equalto', wanted_mib) | list | length == 0
     fail_msg: >-
-      Nothing was changed. The array differs from the plan: check its serial number, the pool's status and free space,
+      Nothing was changed. The array differs from the plan: check its serial number, the pool's status, free space and subscription limit,
       and whether other volumes now use the planned names. Then make a new plan.
     quiet: true
   vars:
