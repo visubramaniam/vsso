@@ -305,3 +305,87 @@ def test_shipped_port_maps():
                      {settings["vsso_serial"]: load()})
         picked = {x["fabric"]: x["port_ids"] for x in plan["server"]["new_paths"]}
         assert picked == {"Fabric-A": ["CL1-A", "CL3-A"], "Fabric-B": ["CL2-A", "CL4-A"]}
+
+
+def host_on(pools, port_1="CL1-A", port_2="CL1-B"):
+    server = {"id": 7, "nickname": "esx-01", "protocol": "FC",
+              "paths": [{"hba_wwn": H1, "port_ids": [port_1]}, {"hba_wwn": H2, "port_ids": [port_2]}]}
+    return {"servers": [server], "host_pools": pools}
+
+
+def test_new_volumes_join_the_hosts_other_volumes():
+    arrays = {"A": array("1", used_tb=20, **host_on([0])), "B": array("2", used_tb=1)}
+    loads = {"1": load(), "2": load()}
+    plan = build(arrays, loads, keep_host_together=True)
+    assert plan["array"]["name"] == "A" and "already holds this host's volumes" in "\n".join(p.plan_text(plan))
+    assert build(arrays, loads, keep_host_together=False)["array"]["name"] == "B"
+
+
+def test_limits_win_over_keeping_a_host_together():
+    arrays = {"A": array("1", **host_on([0])), "B": array("2", used_tb=20)}
+    plan = build(arrays, {"1": load(busy=(0, 90)), "2": load()}, keep_host_together=True)
+    assert plan["array"]["name"] == "B"
+    assert any("host's volumes are on A pool 0, which was not chosen: parity group 1-2 is 90% busy" in f for f in plan["flags"])
+
+
+def test_host_in_several_pools_gets_no_preference():
+    arrays = {"A": array("1", used_tb=20, **host_on([0])), "B": array("2", used_tb=1, **host_on([0]))}
+    plan = build(arrays, {"1": load(), "2": load()}, keep_host_together=True)
+    assert plan["array"]["name"] == "B" and any("several pools (A pool 0, B pool 0)" in f for f in plan["flags"])
+
+
+def test_host_group_without_a_server_is_flagged():
+    groups = [{"port_id": "CL1-A", "wwns": [{"id": H1}]}]
+    assert any("belongs to no registered server" in f for f in build({"A": array("1", host_groups=groups)}, {"1": load()})["flags"])
+    known = array("1", host_groups=groups, **host_on([]))
+    assert not any("no registered server" in f for f in build({"A": known}, {"1": load()})["flags"])
+
+
+def test_processor_can_rank_first():
+    arrays, loads = {"A": array("1", used_tb=1), "B": array("2", used_tb=20)}, {"1": load(mpb=30), "2": load(mpb=10)}
+    assert build(arrays, loads)["array"]["name"] == "A"
+    assert build(arrays, loads, rank_processor_first=True)["array"]["name"] == "B"
+    del loads["2"]["mpbs"]["MPB0"]
+    assert build(arrays, loads, rank_processor_first=True)["array"]["name"] == "A", "unknown load ranks last"
+
+
+def subscribed(rate, located_tb):
+    a = array("1")
+    a["pools"][0].update(virtual_volume_capacity_rate=rate, total_located_capacity_mb=located_tb)
+    return a
+
+
+def test_subscription_limit():
+    # 45 TB pool, limit 200%: 90 TB may be subscribed, and the request adds just under 1 TB.
+    assert build({"A": subscribed(200, 89 * TB)}, {"1": load()})["ok"]
+    plan = build({"A": subscribed(200, 89.5 * TB)}, {"1": load()})
+    assert not plan["ok"] and "subscribed, the pool's limit is 200%" in reasons(plan, "A")
+    assert build({"A": subscribed(-1, 500 * TB)}, {"1": load()})["ok"], "-1 means no limit"
+    plan = build({"A": subscribed(200, None)}, {"1": load()})
+    assert plan["ok"] and any("subscribed capacity is not known" in f for f in plan["flags"])
+
+
+def test_two_wwns_of_a_host_do_not_share_a_port():
+    req = request()
+    req["host"]["hbas"][1]["fabric"] = "Fabric-A"
+    groups = [{"port_id": q, "wwns": [{"id": "20000000000000%02d" % i} for i in range(9)]} for q in ("CL2-A", "CL3-A")]
+    plan = build({"A": array("1", host_groups=groups)}, {"1": load()}, req, paths_per_hba=1)
+    first, second = [x["port_ids"][0] for x in plan["server"]["new_paths"]]
+    assert first == "CL1-A" and second == "CL2-A"
+    # Three ports for four paths: sharing is allowed when nothing else is left.
+    assert build({"A": array("1")}, {"1": load()}, req)["ok"]
+
+
+def test_ports_can_be_balanced_by_luns():
+    def groups():
+        yield {"port_id": "CL1-A", "wwns": [], "lun_paths": [{}] * 40}
+        yield {"port_id": "CL2-A", "wwns": [{"id": "2000000000000001"}], "lun_paths": [{}] * 5}
+        yield {"port_id": "CL3-A", "wwns": [], "lun_paths": [{}] * 30}
+    arrays = {"A": array("1", host_groups=list(groups()))}
+    by_hosts = build(arrays, {"1": load()}, paths_per_hba=1)
+    by_volumes = build(arrays, {"1": load()}, paths_per_hba=1, port_balance="volumes")
+    assert by_hosts["server"]["new_paths"][0]["port_ids"] == ["CL1-A"]
+    assert by_volumes["server"]["new_paths"][0]["port_ids"] == ["CL2-A"]
+    assert "5 LUNs" in "\n".join(p.plan_text(by_volumes))
+    with pytest.raises(p.AnsibleFilterError):
+        build(arrays, {"1": load()}, port_balance="luns")

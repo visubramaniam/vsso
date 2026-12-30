@@ -287,3 +287,30 @@ def test_token_expiry_is_handled(lab):
     lab.vsp360.expire_once = True
     ok(lab.run("plan"))
     assert lab.vsp360.logins == 2
+
+
+def test_second_request_stays_with_the_hosts_volumes(planned):
+    lab = planned
+    ok(lab.run("apply", vsso_approved=True))
+    lab.change(lambda s: s["arrays"]["a2"]["pools"][0].update(available_volume_capacity_mb=20 * TB))
+    ok(lab.run("plan", vsso_volume_base_name="esx01_log"))
+    plan = lab.plan()
+    assert plan["array"]["name"] == "ARRAY-B85-2" and plan["pool"]["holds_host_volumes"]
+    assert not plan["server"]["new_paths"]
+    ok(lab.run("plan", vsso_volume_base_name="esx01_log", vsso_keep_host_together=False))
+    assert lab.plan()["array"]["name"] == "ARRAY-B85-1"
+
+
+def test_ports_balanced_by_volumes(lab):
+    luns = [{"port_id": "CL1-A", "wwns": [], "lun_paths": [{"ldev_id": i, "lun": i} for i in range(9)]}]
+    lab.change(lambda s: s["arrays"]["a2"].update(host_groups=luns))
+    ok(lab.run("plan", vsso_port_balance="volumes", vsso_paths_per_hba=1))
+    plan = lab.plan()
+    assert plan["server"]["new_paths"][0]["port_ids"] == ["CL2-A"]
+    assert {r["port_id"]: r["lun_count"] for r in plan["considered_ports"]}["CL1-A"] == 9
+
+
+def test_subscription_filled_since_the_plan(planned):
+    planned.change(lambda s: s["arrays"]["a2"]["pools"][0].update(virtual_volume_capacity_rate=100, total_located_capacity_mb=45 * TB))
+    failed(planned.run("apply", vsso_approved=True), "The array differs from the plan")
+    assert planned.read()["calls"] == []

@@ -2,12 +2,14 @@
 
 Pure functions with no network access, so every rule can be tested without an array.
 
-Rules carried over from the Ops Center Automator deck:
-  pool: match drive type, rank by usage, drop pools over the busy limit
-  port: on the host's fabric, drop ports over the transfer limit, fewest WWNs, then spread
-Deliberate differences:
-  * a pool is judged on its busiest parity group, not its first
-  * processor (MPB) load breaks ties and has its own limit
+Rules:
+  pool: match drive type, drop pools over a limit, keep a host's volumes together, then rank by usage
+  port: on the host's fabric, drop ports over the transfer limit, one host WWN per port where possible,
+        fewest WWNs (or LUNs), then spread
+Points to know:
+  * a pool is judged on its busiest parity group
+  * processor (MPB) load has its own limit, and breaks ties or ranks first
+  * keeping a host's volumes together never overrides a limit
   * a resource without load history is flagged, never silently kept
   * an array whose newest sample is too old, or that has too little history, is not ranked on load
   * for clusters that span sites, an array at the host's own site can be put first (off unless a site is given)
@@ -115,7 +117,46 @@ def _not_fresh(load):
         load.get("latest_sample") or "none in the window")
 
 
-def _rank_pools(request, arrays, metrics, policy):
+def _host_pools(host, arrays):
+    """Every (array, pool ID) that already holds volumes of this host."""
+    found = set()
+    for name, array in arrays.items():
+        server, _paths, problem = _existing_server(array, host)
+        if server and not problem:
+            found |= {(name, pool_id) for pool_id in array.get("host_pools") or []}
+    return sorted(found)
+
+
+def _unregistered_wwns(array, host):
+    """Host WWNs that sit in host groups the array has not registered as a server, with their ports."""
+    known = {normalize_wwn(p["hba_wwn"]) for s in array.get("servers") or [] for p in s.get("paths") or []
+             if p.get("hba_wwn")}
+    found = {}
+    for group in array.get("host_groups") or []:
+        for wwn in group.get("wwns") or []:
+            found.setdefault(normalize_wwn(wwn["id"] if isinstance(wwn, dict) else wwn), set()).add(group.get("port_id"))
+    wanted = [normalize_wwn(h["wwn"]) for h in host["hbas"]]
+    return [(w, sorted(found[w])) for w in wanted if w in found and w not in known]
+
+
+def _subscription(pool, new_mib):
+    """Return (percent subscribed with the new volumes, limit). The limit is None when the pool has none."""
+    limit = pool.get("virtual_volume_capacity_rate")
+    if limit is None or limit < 0:
+        return None, None
+    total, located = pool.get("total_pool_capacity_mb"), pool.get("total_located_capacity_mb")
+    if not total or total < 0 or located is None or located < 0:
+        return None, limit
+    return 100.0 * (located + new_mib) / total, limit
+
+
+def subscription_ok(pool, new_mib):
+    """False when new volumes would take a pool over its own subscription limit."""
+    after, limit = _subscription(pool, new_mib)
+    return limit is None or after is None or after <= limit
+
+
+def _rank_pools(request, arrays, metrics, policy, home=None):
     wanted_drive = str(request.get("drive_type") or "any").strip().lower()
     new_mib = int(request["volumes"]["count"]) * int(request["volumes"]["capacity_gb"]) * GIB_IN_MIB
     rows = []
@@ -131,6 +172,7 @@ def _rank_pools(request, arrays, metrics, policy):
             pool_id = pool["pool_id"]
             row = {"array": name, "pool_id": pool_id, "pool_name": pool.get("pool_name"), "fresh": fresh,
                    "reasons": [], "flags": [], "mpb_busy_pct": mpb_busy, "site": array.get("site"),
+                   "holds_host_volumes": (name, pool_id) == home,
                    "remote": bool(request["host"].get("site")) and array.get("site") != request["host"]["site"]}
             rows.append(row)
             reject, flag = row["reasons"].append, row["flags"].append
@@ -168,6 +210,13 @@ def _rank_pools(request, arrays, metrics, policy):
                 reject("capacity is not known")
             elif row["used_after_pct"] > policy["pool_used_limit_pct"]:
                 reject("would be %s%% full, limit is %s%%" % (row["used_after_pct"], policy["pool_used_limit_pct"]))
+            row["subscribed_after_pct"], subscription_limit = _subscription(pool, new_mib)
+            if subscription_limit is not None:
+                if row["subscribed_after_pct"] is None:
+                    flag("has a subscription limit of %s%%, but its subscribed capacity is not known" % subscription_limit)
+                elif row["subscribed_after_pct"] > subscription_limit:
+                    reject("would be %.1f%% subscribed, the pool's limit is %s%%" % (
+                        row["subscribed_after_pct"], subscription_limit))
 
             if not fresh:
                 note = _not_fresh(load)
@@ -194,14 +243,10 @@ def _rank_pools(request, arrays, metrics, policy):
             row["eligible"] = not row["reasons"]
 
     def key(row):
-        unknown = 101
-        return (
-            not row["eligible"], not row["fresh"], row["remote"],
-            row["used_after_pct"] if row["used_after_pct"] is not None else unknown,
-            row["busy_pct"] if row["busy_pct"] is not None else unknown,
-            row["mpb_busy_pct"] if row["mpb_busy_pct"] is not None else unknown,
-            row["array"], row["pool_id"],
-        )
+        used, busy, processor = (101 if row[k] is None else row[k] for k in ("used_after_pct", "busy_pct", "mpb_busy_pct"))
+        load = (processor, used, busy) if policy.get("rank_processor_first") else (used, busy, processor)
+        return (not row["eligible"], not row["fresh"], row["remote"], not row["holds_host_volumes"]) + load + (
+            row["array"], row["pool_id"])
     return sorted(rows, key=key)
 
 
@@ -210,8 +255,9 @@ def _rank_pools(request, arrays, metrics, policy):
 def _rate_ports(array, load, policy):
     """One row per storage port, with every reason it cannot be used."""
     fabrics, layout = array.get("port_fabrics") or {}, array.get("port_layout") or {}
-    wwns_on_port = {}
+    wwns_on_port, luns_on_port = {}, {}
     for group in array.get("host_groups") or []:
+        luns_on_port[group.get("port_id")] = luns_on_port.get(group.get("port_id"), 0) + len(group.get("lun_paths") or [])
         for wwn in group.get("wwns") or []:
             wwns_on_port.setdefault(group.get("port_id"), set()).add(
                 normalize_wwn(wwn["id"] if isinstance(wwn, dict) else wwn))
@@ -224,7 +270,9 @@ def _rate_ports(array, load, policy):
         ctl, chb = controller_of(port_id, layout)
         rate = (history.get(port_id) or {}).get("kib_s") if fresh else None
         row = {"port_id": port_id, "wwn": port.get("wwn"), "fabric": fabrics.get(port_id), "ctl": ctl, "chb": chb,
-               "wwn_count": len(wwns_on_port.get(port_id, ())), "kib_s": rate, "reasons": [], "flags": []}
+               "wwn_count": len(wwns_on_port.get(port_id, ())),
+               "lun_count": luns_on_port.get(port_id, 0) if policy.get("port_balance") == "volumes" else None,
+               "kib_s": rate, "reasons": [], "flags": []}
         reject = row["reasons"].append
         if str(port.get("port_type", "")).upper() != "FIBRE":
             reject("port type is %s" % port.get("port_type"))
@@ -251,9 +299,12 @@ def _rate_ports(array, load, policy):
     return rows
 
 
-def _pick_ports(rows, hbas, existing, paths_per_hba):
-    """Choose ports for each HBA. Returns (new paths, chosen ids, problem)."""
-    chosen, new_paths = [], []
+def _pick_ports(rows, hbas, existing, paths_per_hba, server_ports=(), new_luns=0):
+    """Choose ports for each HBA. Returns (new paths, chosen ids, problem).
+
+    server_ports are the ports any WWN of the host already uses, including WWNs that are not in the request.
+    """
+    chosen, new_paths, added = [], [], []
     for ports in existing.values():
         chosen.extend(ports)
 
@@ -265,7 +316,10 @@ def _pick_ports(rows, hbas, existing, paths_per_hba):
     def key(port_id):
         row = rows[port_id]
         unknown_rate = row["kib_s"] is None
-        return (row["wwn_count"] + chosen.count(port_id),) + spread(port_id) + (
+        wwns = row["wwn_count"] + added.count(port_id)
+        balance = (wwns,) if row["lun_count"] is None else (row["lun_count"] + new_luns * added.count(port_id), wwns)
+        # Two WWNs of one host on the same port would fail together, so that is a last resort.
+        return (port_id in server_ports or port_id in added,) + balance + spread(port_id) + (
             unknown_rate, row["kib_s"] or 0, port_id)
 
     for hba in hbas:
@@ -280,6 +334,7 @@ def _pick_ports(rows, hbas, existing, paths_per_hba):
             best = min(options, key=key)
             picked.append(best)
             chosen.append(best)
+            added.append(best)
         if picked:
             new_paths.append({"hba_wwn": wwn, "fabric": hba["fabric"], "port_ids": picked})
 
@@ -292,6 +347,7 @@ def _pick_ports(rows, hbas, existing, paths_per_hba):
                    and r["ctl"] not in controllers and p not in used]
         if options:
             chosen.remove(last["port_ids"][-1])
+            added.remove(last["port_ids"][-1])
             best = min(options, key=key)
             last["port_ids"][-1] = best
             chosen.append(best)
@@ -371,12 +427,16 @@ def build_plan(request, arrays, metrics, policy, unread=None, now=None):
     problems = check_request(request)
     if problems:
         raise AnsibleFilterError("Request is not valid: " + "; ".join(problems))
+    if policy.get("port_balance", "hosts") not in ("hosts", "volumes"):
+        raise AnsibleFilterError("vsso_port_balance must be hosts or volumes, not '%s'" % policy["port_balance"])
     request = copy.deepcopy(request)
     now = now or datetime.now(timezone.utc)
     site = request["host"].get("site")
     names = volume_names(request["volumes"])
     host = request["host"]
-    pools = _rank_pools(request, arrays, metrics, policy)
+    host_pools = _host_pools(host, arrays) if policy.get("keep_host_together") else []
+    home = host_pools[0] if len(host_pools) == 1 else None
+    pools = _rank_pools(request, arrays, metrics, policy, home)
     plan = {"version": PLAN_VERSION, "ok": False, "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "expires_at": (now + timedelta(minutes=int(policy["plan_valid_minutes"]))).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "request": request, "flags": ["%s: could not be read, so it was not considered" % name for name in unread or []],
@@ -386,8 +446,16 @@ def build_plan(request, arrays, metrics, policy, unread=None, now=None):
         if not load.get("fresh"):
             plan["flags"].append("%s: %s" % (name, _not_fresh(load)))
 
+        for wwn, ports in _unregistered_wwns(array, host):
+            plan["flags"].append("%s: %s is in host groups on %s but belongs to no registered server, so volumes there "
+                                 "were not taken into account" % (name, wwn, ", ".join(ports)))
+
     if site and site not in [a.get("site") for a in arrays.values()]:
         plan["flags"].append("no array that could be read is at the host's site, %s" % site)
+
+    if len(host_pools) > 1:
+        plan["flags"].append("host already has volumes in several pools (%s), so none was preferred" % (
+            ", ".join("%s pool %s" % item for item in host_pools)))
 
     port_problems = {}
     for pool in pools:
@@ -405,7 +473,9 @@ def build_plan(request, arrays, metrics, policy, unread=None, now=None):
                 if taken:
                     problem = "volume name %s is already used there" % taken[0]
             if not problem:
-                new_paths, chosen, problem = _pick_ports(rows, host["hbas"], existing, int(policy["paths_per_hba"]))
+                server_ports = {q for path in (server or {}).get("paths") or [] for q in path.get("port_ids") or []}
+                new_paths, chosen, problem = _pick_ports(
+                    rows, host["hbas"], existing, int(policy["paths_per_hba"]), server_ports, len(names))
             port_problems[name] = problem
             plan["considered_ports"] += [dict(r, array=name) for _i, r in sorted(rows.items())]
             if not problem:
@@ -420,7 +490,8 @@ def build_plan(request, arrays, metrics, policy, unread=None, now=None):
             "ok": True,
             "array": {"name": name, "site": array.get("site"), "serial": str(array["serial"]), "model": array.get("model")},
             "pool": {k: pool[k] for k in ("pool_id", "pool_name", "used_pct", "used_after_pct", "busy_pct",
-                                          "busiest_parity_group", "mpb_busy_pct", "drive_types")},
+                                          "busiest_parity_group", "mpb_busy_pct", "drive_types",
+                                          "holds_host_volumes", "subscribed_after_pct")},
             "volumes": [{"name": n, "capacity_gb": int(request["volumes"]["capacity_gb"])} for n in names],
             "server": {"name": host["name"], "os_type": host["os_type"],
                        "os_type_options": host.get("os_type_options") or [],
@@ -431,6 +502,11 @@ def build_plan(request, arrays, metrics, policy, unread=None, now=None):
             "zones": _build_zones(host, name, rows, new_paths),
         })
         plan["flags"] += ["%s pool %s: %s" % (name, pool["pool_id"], f) for f in pool["flags"]]
+        if home and home != (name, pool["pool_id"]):
+            rows_there = [row for row in pools if row["holds_host_volumes"]]
+            why = [r for row in rows_there for r in row["reasons"]] if rows_there else ["it is not an open systems pool"]
+            plan["flags"].append("host's volumes are on %s pool %s, which was not chosen: %s" % (
+                home + ("; ".join(why) or "another pool ranked higher",)))
         for port_id in sorted({p for path in new_paths for p in path["port_ids"]}):
             plan["flags"] += ["%s port %s: %s" % (name, port_id, f) for f in rows[port_id]["flags"]]
         if len({h["fabric"] for h in host["hbas"]}) < 2:
@@ -475,6 +551,7 @@ def plan_text(plan):
                 pool["pool_id"], pool["pool_name"]),
             "  Volumes: %s" % ", ".join(v["name"] for v in plan["volumes"]),
             "  Pool use: %s%% now, up to %s%% once the volumes are full" % (pool["used_pct"], pool["used_after_pct"]),
+            "  Why this pool: %s" % ("it already holds this host's volumes" if pool["holds_host_volumes"] else "best ranked"),
             "  Busiest parity group: %s. Processor: %s" % (_show(pool["busy_pct"], "%"), _show(pool["mpb_busy_pct"], "%")),
             "  Server: %s" % ("already registered" if server["exists"] else "will be registered as %s" % server["os_type"]),
         ]
@@ -500,8 +577,9 @@ def plan_text(plan):
         out.append("PORTS CONSIDERED:")
         for row in plan["considered_ports"]:
             rate = None if row["kib_s"] is None else int(row["kib_s"] / 1024)
-            out.append("  %s %s (%s): %d WWNs, %s: %s" % (
-                row["array"], row["port_id"], row["fabric"] or "no fabric", row["wwn_count"],
+            luns = "" if row["lun_count"] is None else ", %d LUNs" % row["lun_count"]
+            out.append("  %s %s (%s): %d WWNs%s, %s: %s" % (
+                row["array"], row["port_id"], row["fabric"] or "no fabric", row["wwn_count"], luns,
                 _show(rate, " MiB/s"), "; ".join(row["reasons"]) or "ok"))
     return out
 
@@ -539,6 +617,7 @@ class FilterModule(object):
             "vsso_wwn": normalize_wwn,
             "vsso_volume_names": volume_names,
             "vsso_gaps": find_gaps,
+            "vsso_subscription_ok": subscription_ok,
             "vsso_reuse_aliases": reuse_aliases,
             "vsso_hba": lambda wwn: {"hba_wwn": normalize_wwn(wwn)},
         }

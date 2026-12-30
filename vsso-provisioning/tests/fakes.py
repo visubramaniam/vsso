@@ -61,7 +61,9 @@ def run(module, name):
     if name == "hv_vsp_one_port_facts":
         facts(port=[{"id": p["port_id"], "actual_port_speed": "NUMBER_32"} for p in array["ports"]])
     if name == "hv_hg_facts":
-        facts(hostGroups=[g for g in array["host_groups"] if g["port_id"] in spec["port_ids"]])
+        keep = {"wwns": "wwns", "lun_paths": "ldevs"}  # a detail that was not asked for is left out
+        facts(hostGroups=[{k: v for k, v in g.items() if keep.get(k) in [None] + spec["query"]}
+                          for g in array["host_groups"] if g["port_id"] in spec["port_ids"]])
     if name == "hv_vsp_one_server_facts":
         facts(servers=[s for s in servers if spec.get("nickname") in (None, s["nickname"])])
     if name == "hv_vsp_one_volume_facts":

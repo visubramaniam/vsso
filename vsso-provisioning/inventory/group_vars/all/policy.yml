@@ -11,6 +11,13 @@ vsso_pool_used_limit_pct: 80  # counts the new volumes as if they were full
 vsso_port_max_wwns: 64
 vsso_statistic: p95  # average, p95 or peak
 
+# A host whose volumes are all in one pool gets its new ones there too, if that pool meets every limit.
+vsso_keep_host_together: true
+# true ranks pools by their array's busiest processor before pool use.
+vsso_rank_processor_first: false
+# "hosts" prefers ports with the fewest host WWNs. "volumes" prefers ports with the fewest LUNs, and reads slower.
+vsso_port_balance: hosts
+
 # Stale data. "exclude" never places on an array without current load data.
 # "allow" uses such an array only when no array with current data fits, and flags it in the plan.
 vsso_stale_array_action: exclude
@@ -36,6 +43,9 @@ vsso_policy:
   port_transfer_limit_mib_s: "{{ vsso_port_transfer_limit_mib_s | float }}"
   port_max_wwns: "{{ vsso_port_max_wwns | int }}"
   paths_per_hba: "{{ vsso_paths_per_hba | int }}"
+  keep_host_together: "{{ vsso_keep_host_together | bool }}"
+  rank_processor_first: "{{ vsso_rank_processor_first | bool }}"
+  port_balance: "{{ vsso_port_balance }}"
   stale_array_action: "{{ vsso_stale_array_action }}"
   remote_site_action: "{{ vsso_remote_site_action }}"
   min_coverage_pct: "{{ vsso_min_coverage_pct | float }}"
