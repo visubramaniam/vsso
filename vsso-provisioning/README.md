@@ -103,7 +103,8 @@ Move its entry into `vsso_arrays` in `inventory/hosts.yml` and add its login to 
 
 ```
 pip install ansible-core pytest pytest-xdist
-VSSO_HITACHI_COLLECTION=/path/to/vspone_block python -m pytest -n 4 tests
+VSSO_HITACHI_COLLECTION=/path/to/vspone_block VSSO_BROCADE_COLLECTION=/path/to/brocade/fos python -m pytest -n 4 tests
 ```
 
 The playbook tests keep the option checks from Hitachi's own modules, and replace only the part that calls an array.
+They run Brocade's own switch modules and replace only the web request. Without both collections they are skipped.

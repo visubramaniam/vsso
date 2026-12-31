@@ -1,7 +1,7 @@
 """Run the real playbooks from start to finish against fakes.
 
-Needs ansible-core, openssl and Hitachi's collection:
-  VSSO_HITACHI_COLLECTION=/path/to/vspone_block python -m pytest tests
+Needs ansible-core, openssl, and Hitachi's and Brocade's collections:
+  VSSO_HITACHI_COLLECTION=/path/to/vspone_block VSSO_BROCADE_COLLECTION=/path/to/brocade/fos python -m pytest tests
 """
 import json
 import os
@@ -17,7 +17,10 @@ from fakes import FakeVsp360, make_collections  # noqa: E402
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 REAL = os.environ.get("VSSO_HITACHI_COLLECTION") or os.path.expanduser(
     "~/.ansible/collections/ansible_collections/hitachivantara/vspone_block")
-pytestmark = pytest.mark.skipif(not os.path.isdir(REAL), reason="Hitachi's collection is not installed")
+REAL_BROCADE = os.environ.get("VSSO_BROCADE_COLLECTION") or os.path.expanduser(
+    "~/.ansible/collections/ansible_collections/brocade/fos")
+pytestmark = pytest.mark.skipif(not (os.path.isdir(REAL) and os.path.isdir(REAL_BROCADE)),
+                                reason="Hitachi's or Brocade's collection is not installed")
 TB = 1024 * 1024
 FC = ["CL1-A", "CL2-A", "CL1-B", "CL2-B"]
 
@@ -43,7 +46,7 @@ def make_load(mpb, age=30):
 @pytest.fixture(scope="session")
 def collections(tmp_path_factory):
     folder = tmp_path_factory.mktemp("collections")
-    make_collections(REAL, str(folder))
+    make_collections(REAL, REAL_BROCADE, str(folder))
     return str(folder)
 
 
@@ -147,6 +150,7 @@ def test_plan_then_apply(lab):
     assert {p["hba_wwn"]: len(p["port_ids"]) for p in server["paths"]} == {"1000000000000001": 2, "1000000000000002": 2}
     for switch in state["switches"].values():
         assert "old_zone" in switch["cfgs"]["prod"] and len(switch["cfgs"]["prod"]) == 2
+        assert switch["active"] == "prod" and switch["unsaved"] is False
     order = [c[0] for c in state["calls"]]
     assert order.index("brocade_zoning_cfg") < order.index("hv_vsp_one_server") < order.index("hv_vsp_one_volume")
     # Same plan again: nothing new is created.
@@ -204,6 +208,25 @@ def test_wrong_zone_configuration_stops_before_any_change(planned):
     lab.change(lambda s: s["switches"]["s2"].update(active="other"))
     failed(lab.run("apply", vsso_approved=True), "active zone configuration is 'other'")
     assert lab.read()["calls"] == []
+
+
+def test_missing_active_configuration_stops_before_any_change(planned):
+    planned.change(lambda s: s["switches"]["s2"].update(active=None))
+    failed(planned.run("apply", vsso_approved=True), "active zone configuration is 'none'")
+    assert planned.read()["calls"] == []
+
+
+@pytest.mark.parametrize("missing", ["no_defined", "no_effective"])
+def test_missing_zoning_stops_before_any_change(planned, missing):
+    planned.change(lambda s: s["switches"]["s2"].update({missing: True}))
+    failed(planned.run("apply", vsso_approved=True), "did not return its zoning")
+    assert planned.read()["calls"] == []
+
+
+def test_refused_switch_login_stops_before_any_change(planned):
+    planned.change(lambda s: s["switches"]["s2"].update(refuse_login=True))
+    failed(planned.run("apply", vsso_approved=True), "Read zoning")
+    assert planned.read()["calls"] == []
 
 
 def test_existing_alias_is_reused(planned):

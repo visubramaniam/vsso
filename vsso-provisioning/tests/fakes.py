@@ -2,6 +2,7 @@
 
 The array modules keep Hitachi's own argument checks: a copy of the real collection is made, and only
 the part that would call the array is replaced. A wrong option name in a playbook therefore still fails.
+The switch modules are Brocade's own, with only the function that sends the web request replaced.
 """
 import json
 import os
@@ -111,50 +112,81 @@ def run(module, name):
         json.dump(state, f)
     module.exit_json(changed=changed, comments=comments)
 '''
-SWITCH = r'''#!/usr/bin/python
-import json, os
-from ansible.module_utils.basic import AnsibleModule
-NAME = "%(name)s"
-credential = dict(type="dict", required=True, options=dict(
-    fos_ip_addr=dict(type="str", required=True), fos_user_name=dict(type="str", required=True),
-    fos_password=dict(type="str", required=True, no_log=True), https=dict(type="str", required=True)))
-common = dict(credential=credential, vfid=dict(type="int"), throttle=dict(type="int"), timeout=dict(type="int"))
-item = dict(type="list", elements="dict")
-flags = dict(members_add_only=dict(type="bool"), members_remove_only=dict(type="bool"))
-specs = {"brocade_facts": dict(gather_subset=dict(type="list")),
-         "brocade_zoning_alias": dict(flags, aliases=item, aliases_to_delete=item),
-         "brocade_zoning_zone": dict(flags, zones=item, zones_to_delete=item),
-         "brocade_zoning_cfg": dict(flags, cfgs=item, cfgs_to_delete=item, active_cfg=dict(type="str"))}
-module = AnsibleModule(argument_spec=dict(common, **specs[NAME]))
-path = os.environ["VSSO_FAKE_STATE"]
-with open(path) as f:
-    state = json.load(f)
-switch = state["switches"][module.params["credential"]["fos_ip_addr"]]
-if NAME == "brocade_facts":
-    module.exit_json(changed=False, ansible_facts={"brocade_fabric_fabric_switch": [{"name": "10:00:00:00:00:00:00:AA", "domain_id": 1, "ip_address": m} for m in switch["fabric"]], "brocade_zoning": {
-        "effective_configuration": {"cfg_name": switch["active"]},
-        "defined_configuration": {"alias": [{"alias_name": k, "member_entry": {"alias_entry_name": v}} for k, v in switch["aliases"].items()]}}})
-key = {"brocade_zoning_alias": "aliases", "brocade_zoning_zone": "zones", "brocade_zoning_cfg": "cfgs"}[NAME]
-assert module.params["members_add_only"], "existing members would be removed"
-changed = False
-for entry in module.params[key]:
-    members = switch[key].setdefault(entry["name"], [])
-    for member in entry["members"]:
-        if member not in members:
-            members.append(member)
-            changed = True
-if NAME == "brocade_zoning_cfg":
-    switch["active"] = module.params["active_cfg"]
-if changed:
-    state["calls"].append([NAME, module.params["credential"]["fos_ip_addr"], None])
+SWITCH_LOGIC = r'''
+
+# Added by the tests: answers like the REST interface of Fabric OS, in place of the real request.
+def url_helper(url, body, method, auth, result, validate_certs, timeout, credential=None):
+    import json, os
+    from urllib.parse import urlparse
+    path = os.environ["VSSO_FAKE_STATE"]
+    with open(path) as f:
+        state = json.load(f)
+    host, target = urlparse(url).netloc, urlparse(url).path
+    switch = state["switches"][host]
+    if target == "/rest/login" and switch.get("refuse_login"):
+        result.update(failed=True, msg="POST failed")
+        return ERROR_GENERIC, ERROR_GENERIC, None, None
+
+    class Reply(object):
+        def __init__(self, data=None):
+            self.data = b"" if data is None else json.dumps({"Response": data}).encode()
+
+        def read(self):
+            return self.data
+
+        def info(self):
+            return {"Authorization": "Custom_Basic x"}
+
+    kinds = {"alias": ("aliases", "alias-name", "member-entry", "alias-entry-name"),
+             "zone": ("zones", "zone-name", "member-entry", "entry-name"),
+             "cfg": ("cfgs", "cfg-name", "member-zone", "zone-name")}
+
+    def listing(kind):
+        key, name, outer, inner = kinds[kind]
+        extra = {"zone-type": 0} if kind == "zone" else {}
+        return [dict({name: k, outer: {inner: v}}, **extra) for k, v in switch[key].items()] or None
+
+    checksum = "0" * 32
+    zoning = "/rest/running/brocade-zone/"
+    if target in ("/rest/login", "/rest/logout"):
+        return 0, 0, None, Reply()
+    if method == "GET":
+        if target.endswith("/fibrechannel-switch"):
+            data = {"fibrechannel-switch": [{"firmware-version": "v9.2.2a"}]}
+        elif target.endswith("/fabric-switch"):
+            data = {"fabric-switch": [{"name": "10:00:00:00:00:00:00:AA", "domain-id": 1, "ip-address": m} for m in switch["fabric"]]}
+        elif target == zoning + "effective-configuration":
+            data = {} if switch.get("no_effective") else {"effective-configuration": {"checksum": checksum, "default-zone-access": 0}}
+            if data and switch["active"]:
+                data["effective-configuration"]["cfg-name"] = switch["active"]
+        elif target == zoning + "defined-configuration":
+            data = {} if switch.get("no_defined") else {"defined-configuration": {k: listing(k) for k in kinds}}
+        else:
+            kind = target.replace(zoning + "defined-configuration/", "")
+            data = {kind: listing(kind)}
+        return 0, 0, None, Reply(data)
+
+    sent = json.loads(body)
+    if method == "POST" and target == zoning + "defined-configuration":
+        for kind, entries in sent["defined-configuration"].items():
+            key, name, outer, inner = kinds[kind]
+            for entry in entries:
+                switch[key].setdefault(entry[name], []).extend(entry[outer][inner])
+            state["calls"].append(["brocade_zoning_" + kind, host, None])
+        switch["unsaved"] = True
+    elif method == "PATCH" and target == zoning + "effective-configuration":
+        assert sent["effective-configuration"]["checksum"] == checksum
+        switch.update(active=sent["effective-configuration"]["cfg-name"], unsaved=False)
+    else:
+        raise AssertionError("not expected from these playbooks: %s %s" % (method, target))
     with open(path, "w") as f:
         json.dump(state, f)
-module.exit_json(changed=changed)
+    return 0, 0, None, Reply()
 '''
 
 
-def make_collections(real, target):
-    """Copy the real Hitachi collection, then replace the parts that would reach an array."""
+def make_collections(real, real_brocade, target):
+    """Copy the real collections, then replace the parts that would reach an array or a switch."""
     base = os.path.join(target, "ansible_collections")
     hitachi = os.path.join(base, "hitachivantara", "vspone_block")
     os.makedirs(os.path.join(hitachi, "plugins", "modules", "vsp"))
@@ -167,11 +199,10 @@ def make_collections(real, target):
     for name, (cls, method) in ARRAY_MODULES.items():
         with open(os.path.join(hitachi, "plugins", "modules", "vsp", name + ".py"), "w") as f:
             f.write(STUB % {"cls": cls, "method": method, "name": name})
-    brocade = os.path.join(base, "brocade", "fos", "plugins", "modules")
-    os.makedirs(brocade)
-    for name in ("brocade_facts", "brocade_zoning_alias", "brocade_zoning_zone", "brocade_zoning_cfg"):
-        with open(os.path.join(brocade, name + ".py"), "w") as f:
-            f.write(SWITCH % {"name": name})
+    fos = os.path.join(base, "brocade", "fos")
+    shutil.copytree(real_brocade, fos)
+    with open(os.path.join(fos, "plugins", "module_utils", "brocade_url.py"), "a") as f:
+        f.write(SWITCH_LOGIC)
 
 
 class FakeVsp360(object):

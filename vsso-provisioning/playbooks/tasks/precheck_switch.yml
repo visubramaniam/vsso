@@ -20,6 +20,19 @@
     seen: "{{ (members | map(attribute='ip_address', default='') | list + members | map(attribute='name', default='') | list) | map('lower') | list }}"
     missing: "{{ vsso_fabric_switches | map('lower') | difference(seen) | sort }}"
 
+# Brocade's module spells these two names with hyphens and everything inside them with underscores.
+- name: Check that the switch returned its zoning
+  ansible.builtin.assert:
+    that:
+      - zoning['effective-configuration'] | default({}, true) | length > 0
+      - zoning['defined-configuration'] | default({}, true) | length > 0
+    fail_msg: >-
+      Nothing was changed. {{ inventory_hostname }} did not return its zoning, so its active configuration and
+      existing aliases are unknown.
+    quiet: true
+  vars:
+    zoning: "{{ fos.ansible_facts.brocade_zoning }}"
+
 # Enabling a configuration replaces the active one for the whole fabric, so it must already be the active one.
 - name: Check that the zone configuration in the inventory is the active one
   ansible.builtin.assert:
@@ -29,11 +42,11 @@
       inventory says '{{ vsso_zone_cfg }}'. Enabling the wrong one would replace zoning for the whole fabric.
     quiet: true
   vars:
-    active: "{{ fos.ansible_facts.brocade_zoning.effective_configuration.cfg_name | default('none') }}"
+    active: "{{ fos.ansible_facts.brocade_zoning['effective-configuration'].cfg_name | default('none') }}"
 
 # Stops here if a planned name is already used for something else.
 - name: Reuse aliases the fabric already has for these WWNs
   ansible.builtin.set_fact:
     vsso_zones: "{{ plan.zones[vsso_fabric] | vsso_reuse_aliases([defined] | flatten) }}"
   vars:
-    defined: "{{ fos.ansible_facts.brocade_zoning.defined_configuration.alias | default([], true) }}"
+    defined: "{{ fos.ansible_facts.brocade_zoning['defined-configuration'].alias | default([], true) }}"
