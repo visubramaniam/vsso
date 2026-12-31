@@ -147,6 +147,7 @@ def test_plan_then_apply(lab):
     volumes, server = state["arrays"]["a2"]["volumes"], state["arrays"]["a2"]["servers"][0]
     assert [v["nickname"] for v in volumes] == ["esx01_ds001", "esx01_ds002"]
     assert all(v["servers"] == [server["id"]] and v["total_capacity_in_mb"] == 512000 for v in volumes)
+    assert all(v["capacity_saving"] == "COMPRESSION" and v["is_data_reduction_share_enabled"] for v in volumes)
     assert {p["hba_wwn"]: len(p["port_ids"]) for p in server["paths"]} == {"1000000000000001": 2, "1000000000000002": 2}
     for switch in state["switches"].values():
         assert "old_zone" in switch["cfgs"]["prod"] and len(switch["cfgs"]["prod"]) == 2
@@ -252,13 +253,38 @@ def test_pool_filled_since_the_plan(planned):
     assert lab.read()["calls"] == []
 
 
-@pytest.mark.parametrize("broken, message", [("attach", "0 attached"), ("path", "has no path")])
+@pytest.mark.parametrize("broken, message", [
+    ("attach", "0 attached, expected 1. The array said: esx01_ds001: Failed to attach servers to volume: ['The specified volume"),
+    ("path", "The array said: Error validating existing paths: the port is not available. Fix the cause")])
 def test_silent_module_failure_is_caught(planned, broken, message):
     lab = planned
     lab.change(lambda s: s.update(fail=[broken]))
     failed(lab.run("apply", vsso_approved=True), message)
     lab.change(lambda s: s.update(fail=[]))
     ok(lab.run("apply", vsso_approved=True))
+
+
+def existing_volumes(**values):
+    volumes = [dict({"id": 200 + i, "nickname": "esx01_ds00%d" % (i + 1), "pool_id": 0, "total_capacity_in_mb": 512000,
+                     "capacity_saving": "DISABLE", "is_data_reduction_share_enabled": False, "servers": []}, **values) for i in range(2)]
+    return lambda s: s["arrays"]["a2"].update(volumes=volumes)
+
+
+def test_volumes_that_cannot_be_attached_stop_before_any_change(planned):
+    planned.change(existing_volumes())
+    failed(planned.run("apply", vsso_approved=True), "cannot attach esx01_ds001 (volume ID 200), esx01_ds002 (volume ID 201)")
+    assert planned.read()["calls"] == []
+
+
+def test_usable_volumes_already_there_are_attached(planned):
+    planned.change(existing_volumes(is_data_reduction_share_enabled=True, capacity_saving="COMPRESSION"))
+    ok(planned.run("apply", vsso_approved=True))
+    assert [(v["id"], v["servers"]) for v in planned.read()["arrays"]["a2"]["volumes"]] == [(200, [1]), (201, [1])]
+
+
+def test_capacity_saving_cannot_be_off(planned):
+    failed(planned.run("apply", vsso_approved=True, vsso_capacity_saving="disable"), "vsso_capacity_saving is 'disable'")
+    assert planned.read()["calls"] == []
 
 
 def test_rerun_finishes_a_half_done_job(planned):

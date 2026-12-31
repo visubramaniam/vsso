@@ -607,6 +607,22 @@ def find_gaps(plan, servers, volumes):
     return gaps
 
 
+def step_failures(steps):
+    """Return the failures that Hitachi's modules put in a reply marked as successful.
+
+    The server module lists them under errors. The volume module mixes them into comments, starting with "Failed".
+    """
+    found = []
+    for step in steps:
+        for reply in step.get("results") or [step]:
+            texts = [str(t) for t in reply.get("errors") or []]
+            texts += [str(t) for t in reply.get("comments") or [] if str(t).startswith("Failed")]
+            item = reply.get("item")
+            name = (item.get("nickname") or item.get("name")) if isinstance(item, dict) else None
+            found += [("%s: %s" % (name, t) if name else t).rstrip(". ") for t in texts]
+    return found
+
+
 class FilterModule(object):
     def filters(self):
         return {
@@ -617,6 +633,7 @@ class FilterModule(object):
             "vsso_wwn": normalize_wwn,
             "vsso_volume_names": volume_names,
             "vsso_gaps": find_gaps,
+            "vsso_failures": step_failures,
             "vsso_subscription_ok": subscription_ok,
             "vsso_reuse_aliases": reuse_aliases,
             "vsso_hba": lambda wwn: {"hba_wwn": normalize_wwn(wwn)},

@@ -1,4 +1,14 @@
 ---
+- name: Check the capacity saving setting
+  ansible.builtin.assert:
+    that: saving in ['compression', 'deduplication_and_compression']
+    fail_msg: >-
+      Nothing was changed. vsso_capacity_saving is '{{ saving }}', but VSP One Block arrays only attach volumes with
+      capacity saving on. Use compression or deduplication_and_compression.
+    quiet: true
+  vars:
+    saving: "{{ vsso_capacity_saving | default('compression', true) }}"
+
 - name: Read the array's identity
   hitachivantara.vspone_block.vsp.hv_storagesystem_facts:
     connection_info: "{{ vsso_connection }}"
@@ -50,3 +60,17 @@
     pool: "{{ [pools.ansible_facts.storage_pool] | flatten | selectattr('pool_id', 'equalto', plan.pool.pool_id) | first }}"
     wanted_mib: "{{ plan.request.volumes.capacity_gb * 1024 }}"
     new_mib: "{{ vsso_missing | length * plan.request.volumes.capacity_gb * 1024 }}"
+
+# A volume needs data reduction sharing and capacity saving to be attached, and sharing cannot be turned on later.
+- name: Check that volumes already there can be attached
+  ansible.builtin.assert:
+    that: unusable | length == 0
+    fail_msg: >-
+      Nothing was changed. {{ plan.array.name }} cannot attach {{ names | join(', ') }}, made without capacity saving.
+      If they hold nothing you need, delete them, then run this again with the same plan and they will be made correctly.
+    quiet: true
+  vars:
+    unusable: >-
+      {{ vsso_existing | rejectattr('number_of_connecting_servers')
+         | selectattr('capacity_saving', 'equalto', 'DISABLE') | list }}
+    names: "{%- set out = [] -%}{%- for v in unusable -%}{%- set _ = out.append(v.nickname ~ ' (volume ID ' ~ v.id ~ ')') -%}{%- endfor -%}{{ out }}"

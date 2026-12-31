@@ -6,8 +6,8 @@ Ansible makes every change. VSP 360 is only read.
 The starting cluster is two similar arrays, ARRAY-B85-1 and ARRAY-B85-2, in the same data center. All names, serials and
 addresses in this folder are examples.
 
-**Status:** tested against fake arrays, fake switches and trimmed real VSP 360 replies. It has not been run on a real
-array, switch or Automation Platform.
+**Status:** tested against fake arrays, fake switches and trimmed real VSP 360 replies. On a real VSP One Block 85 and real
+switches, zoning, host registration and volume creation have worked. Attaching volumes has not yet, and Automation Platform has not been tried.
 
 ## How it works
 
@@ -37,6 +37,11 @@ An array is stale when any of its parity group, processor or port samples is old
 samples cover fewer than 24 hours of the window, as after a collector outage. Gaps are skipped, not read as zero. Stale arrays are not
 used unless `vsso_stale_array_action` is `allow`.
 
+New volumes always have capacity saving on and share data reduction with snapshots, because a VSP One Block 85 does not attach
+volumes without both. `vsso_capacity_saving` in `policy.yml` picks `compression` or `deduplication_and_compression`. The array
+needs its Adaptive Data Reduction license. Sharing cannot be turned on later, so if a planned volume already exists without
+capacity saving and is not attached, apply stops before any change and names it. Apply never deletes a volume.
+
 For a cluster that spans sites, set `vsso_site` on each array and `vsso_host_site` in the request. An array at the host's
 site then comes first. Neither is set today.
 
@@ -58,6 +63,7 @@ site then comes first. Neither is set today.
 | Port transfer limit | 1500 MiB/s |
 | Pool space limit, with the new volumes full | 80% |
 | Paths for each host WWN | 2 |
+| Capacity saving for new volumes | compression |
 | History and statistic | 14 days, 95th percentile |
 
 ## Run it
@@ -83,7 +89,7 @@ Give requesters access to the workflow only. Anyone who can launch "VSSO apply" 
 
 ## Assumptions to confirm
 
-- The switches are Brocade on Fabric OS 9.2. The Ansible modules have not been tried on a real one.
+- The switches are Brocade on Fabric OS 9.2. Set `vsso_switch_vfid` to -1 when virtual fabrics are off.
 - Zoning one switch reaches the whole fabric, including linked switches that VSP 360 does not manage. Apply first checks that
   SWITCH-A1 and SWITCH-B1 each see the other switches listed in the inventory, and stops if not. Run one apply at a time.
 - The active zone configurations are named Fabric-A and Fabric-B. Apply reads the active name from each switch and stops

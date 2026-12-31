@@ -48,7 +48,7 @@ def run(module, name):
     array = state["arrays"].get(conn["address"])
     if array is None:
         module.fail_json(msg="cannot reach " + conn["address"])
-    servers, volumes, changed, comments = array["servers"], array["volumes"], False, []
+    servers, volumes, changed, comments, errors = array["servers"], array["volumes"], False, [], []
 
     def facts(**data):
         module.exit_json(changed=False, ansible_facts=data)
@@ -71,7 +71,7 @@ def run(module, name):
         found = [v for v in volumes if spec.get("nickname") in (None, v["nickname"])]
         if spec.get("server_id") is not None:
             found = [v for v in found if spec["server_id"] in v["servers"]]
-        facts(volumes=found, comments=[])
+        facts(volumes=[dict(v, number_of_connecting_servers=len(v["servers"])) for v in found], comments=[])
 
     state["calls"].append([name, module.params["state"], spec.get("nickname") or (spec.get("volume_name") or {}).get("base_name")])
     fail = state.get("fail") or []
@@ -84,13 +84,16 @@ def run(module, name):
             if module.params["state"] == "add_hba":
                 server["paths"] += [{"hba_wwn": h["hba_wwn"], "port_ids": []} for h in spec["hbas"]]
             elif "path" in fail:
-                comments.append("Failed to add path")
+                errors.append("Error validating existing paths: the port is not available")  # the real module also succeeds here
             else:
                 for new in spec["paths"]:
                     [p for p in server["paths"] if p["hba_wwn"] == new["hba_wwn"]][0]["port_ids"] += new["port_ids"]
-        changed = not comments
+        changed = not errors
     if name == "hv_vsp_one_volume":
+        saving = (spec.get("capacity_saving") or "disable").upper()
+        volume = [v for v in volumes if spec.get("volume_id") is not None and v["id"] == int(spec["volume_id"])]
         if module.params["state"] == "present":
+            assert not volume, "these playbooks do not change existing volumes"
             if fail and fail[0] == "volume2" and any(c[1] == "present" and c[0] == name for c in state["calls"][:-1]):
                 state["fail"] = []
                 with open(path, "w") as f:
@@ -98,19 +101,21 @@ def run(module, name):
                 module.fail_json(msg="the array lost its connection")
             assert spec["capacity"].endswith("GB")
             volumes.append({"id": 100 + len(volumes), "nickname": spec["volume_name"]["base_name"], "pool_id": spec["pool_id"],
-                            "total_capacity_in_mb": int(spec["capacity"][:-2]) * 1024, "servers": []})
+                            "total_capacity_in_mb": int(spec["capacity"][:-2]) * 1024, "servers": [],
+                            "capacity_saving": saving, "is_data_reduction_share_enabled": spec["is_data_reduction_share_enabled"]})
             changed = True
-        elif "attach" in fail:
-            comments.append("Failed to attach server")  # the real module also succeeds here
+        elif "attach" in fail or not volume[0]["is_data_reduction_share_enabled"] or volume[0]["capacity_saving"] == "DISABLE":
+            # A real B85 refuses volumes without data reduction sharing and capacity saving (SSB 2EAC 0820), and the real module still succeeds.
+            comments.append("Failed to attach servers to volume: ['The specified volume for this operation is not valid.']")
         else:
-            volume = [v for v in volumes if v["id"] == int(spec["volume_id"])][0]
+            volume = volume[0]
             for server_id in spec["server_ids"]:
                 if server_id not in volume["servers"]:
                     volume["servers"].append(server_id)
                     changed = True
     with open(path, "w") as f:
         json.dump(state, f)
-    module.exit_json(changed=changed, comments=comments)
+    module.exit_json(changed=changed, comments=comments, errors=errors)
 '''
 SWITCH_LOGIC = r'''
 
