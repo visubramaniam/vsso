@@ -22,6 +22,10 @@ vsso_port_balance: hosts
 # It cannot be off, because the array would not attach them. Compression is used if this line is missing.
 vsso_capacity_saving: compression
 
+# The array chooses LUN IDs. When hosts that share a volume end up with different ones, apply reports a failure after
+# attaching, because VMware requires the same ID on every host. false reports success and only lists the IDs.
+vsso_require_same_lun: true
+
 # Stale data. "exclude" never places on an array without current load data.
 # "allow" uses such an array only when no array with current data fits, and flags it in the plan.
 vsso_stale_array_action: exclude

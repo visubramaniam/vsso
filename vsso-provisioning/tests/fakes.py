@@ -68,10 +68,15 @@ def run(module, name):
     if name == "hv_vsp_one_server_facts":
         facts(servers=[s for s in servers if spec.get("nickname") in (None, s["nickname"])])
     if name == "hv_vsp_one_volume_facts":
-        found = [v for v in volumes if spec.get("nickname") in (None, v["nickname"])]
+        # As on a real array: names match in part, a list leaves LUNs out, and one volume comes back without a list around it.
+        found = [v for v in volumes if (spec.get("nickname") or "") in v["nickname"]]
         if spec.get("server_id") is not None:
             found = [v for v in found if spec["server_id"] in v["servers"]]
-        facts(volumes=[dict(v, number_of_connecting_servers=len(v["servers"])) for v in found], comments=[])
+        found = [dict(v, number_of_connecting_servers=len(v["servers"])) for v in found]
+        if spec.get("volume_id"):
+            one = [v for v in found if v["id"] == int(spec["volume_id"]) and "read" not in (state.get("fail") or [])]
+            facts(volumes=one[0] if one else "Did not find the volume", comments=[])
+        facts(volumes=[dict(v, luns=[]) for v in found], comments=[])
 
     state["calls"].append([name, module.params["state"], spec.get("nickname") or (spec.get("volume_name") or {}).get("base_name")])
     fail = state.get("fail") or []
@@ -88,6 +93,9 @@ def run(module, name):
             else:
                 for new in spec["paths"]:
                     [p for p in server["paths"] if p["hba_wwn"] == new["hba_wwn"]][0]["port_ids"] += new["port_ids"]
+                    for v in volumes:  # volumes the server already has appear on its new path
+                        lun = [x["lun"] for x in v["luns"] if x["server_id"] == server["id"]][:1]
+                        v["luns"] += [{"lun": n, "port_id": q, "server_id": server["id"]} for n in lun for q in new["port_ids"]]
         changed = not errors
     if name == "hv_vsp_one_volume":
         saving = (spec.get("capacity_saving") or "disable").upper()
@@ -101,7 +109,7 @@ def run(module, name):
                 module.fail_json(msg="the array lost its connection")
             assert spec["capacity"].endswith("GB")
             volumes.append({"id": 100 + len(volumes), "nickname": spec["volume_name"]["base_name"], "pool_id": spec["pool_id"],
-                            "total_capacity_in_mb": int(spec["capacity"][:-2]) * 1024, "servers": [],
+                            "total_capacity_in_mb": int(spec["capacity"][:-2]) * 1024, "servers": [], "luns": [],
                             "capacity_saving": saving, "is_data_reduction_share_enabled": spec["is_data_reduction_share_enabled"]})
             changed = True
         elif "attach" in fail or not volume[0]["is_data_reduction_share_enabled"] or volume[0]["capacity_saving"] == "DISABLE":
@@ -110,8 +118,12 @@ def run(module, name):
         else:
             volume = volume[0]
             for server_id in spec["server_ids"]:
-                if server_id not in volume["servers"]:
-                    volume["servers"].append(server_id)
+                if server_id not in [x["server_id"] for x in volume["luns"]]:  # the real module looks at LUNs too
+                    used = {x["lun"] for v in volumes for x in v["luns"] if x["server_id"] == server_id}
+                    lun = min(set(range(2048)) - used)
+                    ports = [q for s in servers if s["id"] == server_id for p in s["paths"] for q in p["port_ids"]]
+                    volume["servers"] = sorted(set(volume["servers"]) | {server_id})
+                    volume["luns"] += [{"lun": lun, "port_id": q, "server_id": server_id} for q in ports]
                     changed = True
     with open(path, "w") as f:
         json.dump(state, f)

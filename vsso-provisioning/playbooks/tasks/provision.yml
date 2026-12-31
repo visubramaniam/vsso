@@ -1,78 +1,17 @@
 ---
 # These modules report some failures in their reply and still succeed, so the replies are kept and verify.yml reads
 # everything back.
-- name: Find the server
-  hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
-    connection_info: "{{ vsso_connection }}"
-    spec:
-      nickname: "{{ plan.server.name }}"
-      include_details: true
-  register: before
-
-- name: Register the server
-  hitachivantara.vspone_block.vsp.hv_vsp_one_server:
-    connection_info: "{{ vsso_connection }}"
-    state: present
-    spec:
-      nickname: "{{ plan.server.name }}"
-      protocol: FC
-      os_type: "{{ plan.server.os_type }}"
-      os_type_options: "{{ plan.server.os_type_options | default(omit, true) }}"
-  when: before.ansible_facts.servers | selectattr('nickname', 'equalto', plan.server.name) | list | length == 0
-  register: step_server
-
-- name: Read the server
-  hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
-    connection_info: "{{ vsso_connection }}"
-    spec:
-      nickname: "{{ plan.server.name }}"
-      include_details: true
-  register: after
-
-- name: Check that the server exists
-  ansible.builtin.assert:
-    that: matches | length == 1
-    fail_msg: "Server {{ plan.server.name }} was not registered. No volume was created. {{ [step_server] | vsso_failures | join('; ') }}"
-    quiet: true
-  vars:
-    matches: "{{ after.ansible_facts.servers | selectattr('nickname', 'equalto', plan.server.name) | list }}"
-
-- name: Note the server's ID and what it still needs
+- name: Start with nothing refused
   ansible.builtin.set_fact:
-    vsso_server_id: "{{ server.id }}"
-    vsso_new_hbas: "{{ plan.server.hbas | difference(have) }}"
-    vsso_new_paths: >-
-      {%- set out = [] -%}
-      {%- for p in plan.server.new_paths -%}
-      {%- set current = server.paths | default([], true) | selectattr('hba_wwn', 'equalto', p.hba_wwn)
-          | map(attribute='port_ids') | flatten | list -%}
-      {%- set todo = p.port_ids | difference(current) -%}
-      {%- if todo -%}{%- set _ = out.append({'hba_wwn': p.hba_wwn, 'port_ids': todo}) -%}{%- endif -%}
-      {%- endfor -%}
-      {{ out }}
-  vars:
-    server: "{{ after.ansible_facts.servers | selectattr('nickname', 'equalto', plan.server.name) | first }}"
-    have: "{{ server.paths | default([], true) | map(attribute='hba_wwn') | select | map('vsso_wwn') | list }}"
+    vsso_refused: []
+    vsso_server_ids: []
 
-- name: Add the host's WWNs
-  hitachivantara.vspone_block.vsp.hv_vsp_one_server:
-    connection_info: "{{ vsso_connection }}"
-    state: add_hba
-    spec:
-      server_id: "{{ vsso_server_id | int }}"
-      hbas: "{{ vsso_new_hbas | map('vsso_hba') | list }}"
-  when: vsso_new_hbas | length > 0
-  register: step_hbas
-
-- name: Add the host's paths
-  hitachivantara.vspone_block.vsp.hv_vsp_one_server:
-    connection_info: "{{ vsso_connection }}"
-    state: add_path
-    spec:
-      server_id: "{{ vsso_server_id | int }}"
-      paths: "{{ vsso_new_paths }}"
-  when: vsso_new_paths | length > 0
-  register: step_paths
+- name: Register each host
+  ansible.builtin.include_tasks: host.yml
+  loop: "{{ plan.servers }}"
+  loop_control:
+    loop_var: host
+    label: "{{ host.name }}"
 
 # One call per volume, so a second run creates only the ones that are missing.
 - name: Create volumes
@@ -80,7 +19,7 @@
     connection_info: "{{ vsso_connection }}"
     state: present
     spec:
-      capacity: "{{ item.capacity_gb }}GB"
+      capacity: "{{ item.capacity_mib // 1024 }}GB"
       pool_id: "{{ plan.pool.pool_id }}"
       volume_name:
         base_name: "{{ item.name }}"
@@ -92,7 +31,7 @@
     label: "{{ item.name }}"
   register: step_create
 
-- name: Read volume IDs and attachments
+- name: Read volume IDs
   hitachivantara.vspone_block.vsp.hv_vsp_one_volume_facts:
     connection_info: "{{ vsso_connection }}"
     spec:
@@ -102,20 +41,29 @@
     label: "{{ item.name }}"
   register: current
 
-- name: Attach volumes to the server
+- name: Keep the planned volumes, in the order of the plan
+  ansible.builtin.set_fact:
+    vsso_volumes: >-
+      {%- set out = [] -%}
+      {%- for r in current.results -%}
+      {%- set _ = out.extend(r.ansible_facts.volumes | selectattr('nickname', 'equalto', r.item.name) | list) -%}
+      {%- endfor -%}
+      {{ out }}
+
+# The array picks the LUN IDs, and the interface has no way to ask for one. Every host is attached in the same call, one
+# volume after another in the order of the plan, so that hosts with the same volumes are numbered alike.
+- name: Attach each volume to every host
   hitachivantara.vspone_block.vsp.hv_vsp_one_volume:
     connection_info: "{{ vsso_connection }}"
     state: attach_server
     spec:
       volume_id: "{{ item.id }}"
-      server_ids: ["{{ vsso_server_id | int }}"]
-  loop: >-
-    {{ current.results | map(attribute='ansible_facts.volumes') | flatten
-       | selectattr('nickname', 'in', plan.volumes | map(attribute='name') | list) | list }}
+      server_ids: "{{ vsso_server_ids }}"
+  loop: "{{ vsso_volumes }}"
   loop_control:
     label: "{{ item.nickname }}"
   register: step_attach
 
 - name: Keep the reasons the array gave for anything it refused
   ansible.builtin.set_fact:
-    vsso_refused: "{{ [step_server, step_hbas, step_paths, step_create, step_attach] | vsso_failures }}"
+    vsso_refused: "{{ vsso_refused + [step_create, step_attach] | vsso_failures }}"

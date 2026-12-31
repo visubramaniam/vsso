@@ -12,6 +12,8 @@ Points to know:
   * keeping a host's volumes together never overrides a limit
   * a resource without load history is flagged, never silently kept
   * an array whose newest sample is too old, or that has too little history, is not ranked on load
+  * hosts in one request get the same volumes, so they are all placed on the same array
+  * hosts can be added to volumes that already exist: the volumes decide the array, and no space is needed
   * for clusters that span sites, an array at the host's own site can be put first (off unless a site is given)
 """
 
@@ -31,7 +33,7 @@ except ImportError:  # unit tests without Ansible
     class AnsibleFilterError(Exception):
         pass
 
-PLAN_VERSION = 1
+PLAN_VERSION = 2
 OS_TYPES = ("Linux", "HP-UX", "Solaris", "AIX", "VMware", "Windows")
 GIB_IN_MIB = 1024
 WWN_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -72,31 +74,60 @@ def volume_names(spec):
     return ["%s%s" % (spec["base_name"], str(start + i).zfill(digits)) for i in range(int(spec["count"]))]
 
 
+def parse_hosts(text, name="", hbas=""):
+    """Turn the form fields into a list of hosts.
+
+    text (vsso_hosts) names any number of hosts: "host WWN fabric" on each line, with a host's other WWNs on more lines or
+    as more "WWN fabric" pairs on the same line. name and hbas (vsso_host_name and vsso_host_hbas) describe a single host.
+    """
+    if str(text or "").strip():
+        if str(name or "").strip() or str(hbas or "").strip():
+            raise AnsibleFilterError("Use either vsso_hosts or vsso_host_name with vsso_host_hbas, not both")
+        hosts = {}
+        for line in str(text).splitlines():
+            words = line.split()
+            if words:
+                found = hosts.setdefault(words[0], [])
+                found += [{"wwn": words[i], "fabric": (words[i + 1:i + 2] or [""])[0]} for i in range(1, len(words), 2)]
+        return [{"name": n, "hbas": h} for n, h in hosts.items()]
+    lines = [line.split() for line in str(hbas or "").splitlines() if line.strip()]
+    return [{"name": str(name or "").strip(), "hbas": [{"wwn": w[0], "fabric": (w[1:2] or [""])[0]} for w in lines]}]
+
+
 def check_request(request):
     """Return a list of problems in a request. Empty means valid."""
     problems = []
-    host, volumes = request.get("host") or {}, request.get("volumes") or {}
+    hosts, volumes = request.get("hosts") or [], request.get("volumes") or {}
 
-    if not HOST_NAME_RE.match(str(host.get("name", ""))):
-        problems.append("host.name must be 1 to 32 letters, digits, '-' or '_'")
-    if host.get("os_type") not in OS_TYPES:
-        problems.append("host.os_type must be one of: " + ", ".join(OS_TYPES))
-    seen = set()
-    for hba in host.get("hbas") or []:
-        try:
-            wwn = normalize_wwn(hba.get("wwn", ""))
-        except AnsibleFilterError as err:
-            problems.append(str(err))
-            continue
-        if wwn in seen:
-            problems.append("WWN %s is listed twice" % wwn)
-        seen.add(wwn)
-        if not hba.get("fabric"):
-            problems.append("WWN %s has no fabric" % wwn)
-    if not host.get("hbas"):
-        problems.append("host.hbas needs at least one WWN and its fabric")
+    if request.get("os_type") not in OS_TYPES:
+        problems.append("the host operating system must be one of: " + ", ".join(OS_TYPES))
+    if not hosts:
+        problems.append("the request needs at least one host")
+    names, seen = set(), set()
+    for host in hosts:
+        name = str(host.get("name", ""))
+        if not HOST_NAME_RE.match(name):
+            problems.append("host name '%s' must be 1 to 32 letters, digits, '-' or '_'" % name)
+        if name.lower() in names:
+            problems.append("host %s is listed twice" % name)
+        names.add(name.lower())
+        for hba in host.get("hbas") or []:
+            try:
+                wwn = normalize_wwn(hba.get("wwn", ""))
+            except AnsibleFilterError as err:
+                problems.append("%s: %s" % (name, err))
+                continue
+            if wwn in seen:
+                problems.append("WWN %s is listed twice" % wwn)
+            seen.add(wwn)
+            if not hba.get("fabric"):
+                problems.append("WWN %s has no fabric" % wwn)
+        if not host.get("hbas"):
+            problems.append("host %s needs at least one WWN and its fabric" % name)
 
-    for key, low, high in (("count", 1, 100), ("capacity_gb", 1, 262144)):
+    # The size of volumes that already exist is read from the array.
+    limits = (("count", 1, 100),) + (() if volumes.get("existing") else (("capacity_gb", 1, 262144),))
+    for key, low, high in limits:
         try:
             number = int(volumes.get(key))
             if str(volumes.get(key)).strip() != str(number) or not low <= number <= high:
@@ -117,12 +148,12 @@ def _not_fresh(load):
         load.get("latest_sample") or "none in the window")
 
 
-def _host_pools(host, arrays):
-    """Every (array, pool ID) that already holds volumes of this host."""
+def _host_pools(hosts, arrays):
+    """Every (array, pool ID) that already holds volumes of these hosts."""
     found = set()
     for name, array in arrays.items():
-        server, _paths, problem = _existing_server(array, host)
-        if server and not problem:
+        servers = [_existing_server(array, host) for host in hosts]
+        if any(server and not problem for server, _paths, problem in servers):
             found |= {(name, pool_id) for pool_id in array.get("host_pools") or []}
     return sorted(found)
 
@@ -157,8 +188,10 @@ def subscription_ok(pool, new_mib):
 
 
 def _rank_pools(request, arrays, metrics, policy, home=None):
+    site = request.get("site")
     wanted_drive = str(request.get("drive_type") or "any").strip().lower()
-    new_mib = int(request["volumes"]["count"]) * int(request["volumes"]["capacity_gb"]) * GIB_IN_MIB
+    new_mib = 0 if request["volumes"].get("existing") else (
+        int(request["volumes"]["count"]) * int(request["volumes"]["capacity_gb"]) * GIB_IN_MIB)
     rows = []
 
     for name, array in sorted(arrays.items()):
@@ -173,14 +206,14 @@ def _rank_pools(request, arrays, metrics, policy, home=None):
             row = {"array": name, "pool_id": pool_id, "pool_name": pool.get("pool_name"), "fresh": fresh,
                    "reasons": [], "flags": [], "mpb_busy_pct": mpb_busy, "site": array.get("site"),
                    "holds_host_volumes": (name, pool_id) == home,
-                   "remote": bool(request["host"].get("site")) and array.get("site") != request["host"]["site"]}
+                   "remote": bool(site) and array.get("site") != site}
             rows.append(row)
             reject, flag = row["reasons"].append, row["flags"].append
 
             total, free = pool.get("total_pool_capacity_mb"), pool.get("available_volume_capacity_mb")
             if row["remote"]:
                 note = "host is at %s and this array is at %s, so all its I/O would cross between sites" % (
-                    request["host"]["site"], row["site"])
+                    site, row["site"])
                 (flag if policy["remote_site_action"] == "allow" else reject)(note)
 
             row["used_pct"] = row["used_after_pct"] = None
@@ -378,10 +411,9 @@ def _zone_name(*parts):
     return re.sub(r"[^A-Za-z0-9_]", "_", "_".join(str(p) for p in parts))[:64]
 
 
-def _build_zones(host, array_name, rows, new_paths):
+def _add_zones(zones, host, array_name, rows, new_paths):
     """One zone per HBA (single initiator), holding every storage port it gains."""
     order = [normalize_wwn(h["wwn"]) for h in host["hbas"]]
-    zones = {}
     for path in new_paths:
         hba_alias = _zone_name(host["name"], "hba%d" % (order.index(path["hba_wwn"]) + 1), path["hba_wwn"][-6:])
         targets = [{"name": _zone_name(array_name, p), "wwn": colon_wwn(rows[p]["wwn"])} for p in path["port_ids"]]
@@ -389,7 +421,6 @@ def _build_zones(host, array_name, rows, new_paths):
             "name": _zone_name(hba_alias, array_name),
             "aliases": [{"name": hba_alias, "wwn": colon_wwn(path["hba_wwn"])}] + targets,
         })
-    return zones
 
 
 def reuse_aliases(zones, defined):
@@ -422,6 +453,80 @@ def plan_checksum(plan):
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
 
+def _place_hosts(hosts, array, load, policy, new_luns):
+    """Give every host its paths on one array. Returns (servers, port rows, chosen ports by host, problem)."""
+    rows = _rate_ports(array, load, policy)
+    shown = copy.deepcopy(rows)  # the plan shows each port as it is before this request
+    servers, chosen = [], {}
+    for host in hosts:
+        server, existing, problem = _existing_server(array, host)
+        if not problem:
+            server_ports = {q for path in (server or {}).get("paths") or [] for q in path.get("port_ids") or []}
+            new_paths, chosen[host["name"]], problem = _pick_ports(
+                rows, host["hbas"], existing, int(policy["paths_per_hba"]), server_ports, new_luns)
+        if problem:
+            return [], shown, {}, problem if len(hosts) == 1 else "%s: %s" % (host["name"], problem)
+        # Count what this host adds, so that the next one is spread over the ports left.
+        for port_id in [q for path in new_paths for q in path["port_ids"]]:
+            row = rows[port_id]
+            row["wwn_count"] += 1
+            if row["lun_count"] is not None:
+                row["lun_count"] += new_luns
+            if row["wwn_count"] >= policy["port_max_wwns"]:
+                row["reasons"].append("reaches %d WWNs with this request" % row["wwn_count"])
+        servers.append({"name": host["name"], "exists": bool(server), "id": (server or {}).get("id"),
+                        "hbas": [normalize_wwn(h["wwn"]) for h in host["hbas"]], "new_paths": new_paths})
+    return servers, shown, chosen, None
+
+
+def _find_existing(names, arrays):
+    """Find volumes that must already exist. Returns (array name, volumes in LUN order, problem)."""
+    where = {n: [(name, v) for name, a in sorted(arrays.items()) for v in a.get("volumes") or [] if v.get("nickname") == n]
+             for n in names}
+    missing = [n for n in names if not where[n]]
+    if missing:
+        return None, [], "no array that could be read has a volume named %s" % ", ".join(missing)
+    for name in names:
+        if len(where[name]) > 1:
+            return None, [], "volume name %s is used more than once (%s), so it is not clear which one is meant" % (
+                name, ", ".join("%s volume ID %s" % (a, v["id"]) for a, v in where[name]))
+    homes = sorted({(where[n][0][0], where[n][0][1].get("pool_id")) for n in names})
+    if len(homes) > 1:
+        return None, [], "the volumes are in different pools (%s). Make one request for each pool" % (
+            ", ".join("%s pool %s" % h for h in homes))
+    volumes = [where[n][0][1] for n in names]
+    refused = cannot_attach(volumes)
+    if refused:
+        return None, [], "%s cannot be attached to more hosts, because they were made without capacity saving or data reduction sharing" % (
+            ", ".join("%s (volume ID %s)" % (v["nickname"], v["id"]) for v in refused))
+    # The array numbers LUNs itself. Attaching in the order of today's LUNs gives new hosts the best chance of the same ones.
+    volumes.sort(key=lambda v: (not v.get("luns"), min([x["lun"] for x in v.get("luns") or []] or [0]), names.index(v["nickname"])))
+    return homes[0][0], volumes, None
+
+
+def cannot_attach(volumes):
+    """Volumes a VSP One Block 85 refuses to attach: data reduction sharing or capacity saving is off."""
+    return [v for v in volumes if v.get("capacity_saving") == "DISABLE" or v.get("is_data_reduction_share_enabled") is False]
+
+
+def _lun_flags(servers, volumes, array):
+    """Say when hosts are likely to end up with different LUN IDs for one volume. The array assigns them."""
+    present = {v["name"]: sorted(v["luns"]) for v in volumes}
+    attached = {s for v in volumes for s in v["attached_ids"]}
+    counts = array.get("server_volume_counts") or {}
+    out = ["volume %s already has more than one LUN ID (%s)" % (n, ", ".join(map(str, luns)))
+           for n, luns in sorted(present.items()) if len(luns) > 1]
+    joining = [s for s in servers if s["id"] is None or s["id"] not in attached]
+    if not joining or len(servers) + len(attached) < 2:
+        return out
+    busy = [s["name"] for s in joining if s["exists"] and counts.get(str(s["id"]), 1)]
+    if busy and (attached or len(joining) > 1):
+        out.append("%s already has other volumes, so LUN IDs may differ between hosts" % ", ".join(busy))
+    elif attached and [present[v["name"]] for v in volumes] != [[i] for i in range(len(volumes))]:
+        out.append("the volumes are not at LUN 0 to %d on the hosts that have them, so new hosts may get other LUN IDs" % (len(volumes) - 1))
+    return out
+
+
 def build_plan(request, arrays, metrics, policy, unread=None, now=None):
     """Choose array, pool and ports. plan['ok'] says whether anything fits."""
     problems = check_request(request)
@@ -431,88 +536,112 @@ def build_plan(request, arrays, metrics, policy, unread=None, now=None):
         raise AnsibleFilterError("vsso_port_balance must be hosts or volumes, not '%s'" % policy["port_balance"])
     request = copy.deepcopy(request)
     now = now or datetime.now(timezone.utc)
-    site = request["host"].get("site")
+    site, hosts, existing = request.get("site"), request["hosts"], bool(request["volumes"].get("existing"))
     names = volume_names(request["volumes"])
-    host = request["host"]
-    host_pools = _host_pools(host, arrays) if policy.get("keep_host_together") else []
+    whose = "host's" if len(hosts) == 1 else "hosts'"
+    host_pools = _host_pools(hosts, arrays) if policy.get("keep_host_together") and not existing else []
     home = host_pools[0] if len(host_pools) == 1 else None
     pools = _rank_pools(request, arrays, metrics, policy, home)
     plan = {"version": PLAN_VERSION, "ok": False, "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "expires_at": (now + timedelta(minutes=int(policy["plan_valid_minutes"]))).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "request": request, "flags": ["%s: could not be read, so it was not considered" % name for name in unread or []],
             "considered_pools": pools, "considered_ports": []}
+
+    found = []
+    if existing:
+        home_array, found, problem = _find_existing(names, arrays)
+        if problem:
+            plan["flags"].append(problem)
+        # The volumes stay where they are. Pool limits are for new volumes, so here they are only worth knowing.
+        pools = [p for p in pools if found and (p["array"], p["pool_id"]) == (home_array, found[0].get("pool_id"))]
+        for pool in pools:
+            pool.update(flags=pool["flags"] + pool["reasons"], reasons=[], eligible=True)
+        if found and not pools:
+            plan["flags"].append("the volumes are in %s pool %s, which is not an open systems pool" % (home_array, found[0].get("pool_id")))
+        plan["considered_pools"] = pools
+
     for name, array in sorted(arrays.items()):
         load = metrics.get(str(array["serial"])) or {}
+        if existing and name not in [p["array"] for p in pools]:
+            continue
         if not load.get("fresh"):
             plan["flags"].append("%s: %s" % (name, _not_fresh(load)))
 
-        for wwn, ports in _unregistered_wwns(array, host):
-            plan["flags"].append("%s: %s is in host groups on %s but belongs to no registered server, so volumes there "
-                                 "were not taken into account" % (name, wwn, ", ".join(ports)))
+        for host in hosts:
+            for wwn, ports in _unregistered_wwns(array, host):
+                plan["flags"].append("%s: %s is in host groups on %s but belongs to no registered server, so volumes there "
+                                     "were not taken into account" % (name, wwn, ", ".join(ports)))
 
     if site and site not in [a.get("site") for a in arrays.values()]:
         plan["flags"].append("no array that could be read is at the host's site, %s" % site)
 
     if len(host_pools) > 1:
-        plan["flags"].append("host already has volumes in several pools (%s), so none was preferred" % (
-            ", ".join("%s pool %s" % item for item in host_pools)))
+        plan["flags"].append("%s already volumes in several pools (%s), so none was preferred" % (
+            "host has" if len(hosts) == 1 else "hosts have", ", ".join("%s pool %s" % item for item in host_pools)))
 
-    port_problems = {}
+    placed = {}
     for pool in pools:
         if not pool["eligible"]:
             continue
         name = pool["array"]
         array = arrays[name]
-        if name not in port_problems:
-            load = metrics.get(str(array["serial"])) or {}
-            rows = _rate_ports(array, load, policy)
-            server, existing, problem = _existing_server(array, host)
-            new_paths, chosen = [], []
-            if not problem:
-                taken = sorted(set(names) & set(array.get("volume_names") or []))
-                if taken:
-                    problem = "volume name %s is already used there" % taken[0]
-            if not problem:
-                server_ports = {q for path in (server or {}).get("paths") or [] for q in path.get("port_ids") or []}
-                new_paths, chosen, problem = _pick_ports(
-                    rows, host["hbas"], existing, int(policy["paths_per_hba"]), server_ports, len(names))
-            port_problems[name] = problem
+        if name not in placed:
+            servers, rows, chosen, problem = _place_hosts(
+                hosts, array, metrics.get(str(array["serial"])) or {}, policy, len(names))
+            taken = sorted(set(names) & {v["nickname"] for v in array.get("volumes") or []})
+            if taken and not existing:
+                problem = "volume name %s is already used there. To give hosts that volume, set vsso_use_existing_volumes" % taken[0]
+            placed[name] = (servers, rows, chosen, problem)
             plan["considered_ports"] += [dict(r, array=name) for _i, r in sorted(rows.items())]
-            if not problem:
-                selected = (array, rows, server, new_paths, chosen)
-        if port_problems[name]:
+        servers, rows, chosen, problem = placed[name]
+        if problem:
             pool["eligible"] = False
-            pool["reasons"].append(port_problems[name])
+            pool["reasons"].append(problem)
             continue
 
-        array, rows, server, new_paths, chosen = selected
+        if existing:
+            nicknames = {s["id"]: s.get("nickname") or s.get("nick_name") for s in array.get("servers") or []}
+            volumes = []
+            for v in found:
+                ids = sorted({x["server_id"] for x in v.get("luns") or []})
+                volumes.append({"name": v["nickname"], "id": v["id"], "capacity_mib": v["total_capacity_in_mb"],
+                                "attached_ids": ids, "attached_to": [nicknames.get(i) or "server ID %s" % i for i in ids],
+                                "luns": sorted({x["lun"] for x in v.get("luns") or []})})
+        else:
+            volumes = [{"name": n, "id": None, "capacity_mib": int(request["volumes"]["capacity_gb"]) * GIB_IN_MIB,
+                        "attached_ids": [], "attached_to": [], "luns": []} for n in names]
+        zones = {}
+        for host, server in zip(hosts, servers):
+            _add_zones(zones, host, name, rows, server["new_paths"])
         plan.update({
             "ok": True,
             "array": {"name": name, "site": array.get("site"), "serial": str(array["serial"]), "model": array.get("model")},
             "pool": {k: pool[k] for k in ("pool_id", "pool_name", "used_pct", "used_after_pct", "busy_pct",
                                           "busiest_parity_group", "mpb_busy_pct", "drive_types",
                                           "holds_host_volumes", "subscribed_after_pct")},
-            "volumes": [{"name": n, "capacity_gb": int(request["volumes"]["capacity_gb"])} for n in names],
-            "server": {"name": host["name"], "os_type": host["os_type"],
-                       "os_type_options": host.get("os_type_options") or [],
-                       "exists": bool(server), "hbas": [normalize_wwn(h["wwn"]) for h in host["hbas"]],
-                       "known_hbas": sorted(normalize_wwn(p["hba_wwn"]) for p in (server or {}).get("paths") or []
-                                            if p.get("hba_wwn")),
-                       "new_paths": new_paths},
-            "zones": _build_zones(host, name, rows, new_paths),
+            "existing_volumes": existing,
+            "volumes": volumes,
+            "os_type": request["os_type"], "os_type_options": request.get("os_type_options") or [],
+            "servers": servers,
+            "zones": zones,
         })
         plan["flags"] += ["%s pool %s: %s" % (name, pool["pool_id"], f) for f in pool["flags"]]
+        plan["flags"] += _lun_flags(servers, volumes, array)
         if home and home != (name, pool["pool_id"]):
             rows_there = [row for row in pools if row["holds_host_volumes"]]
             why = [r for row in rows_there for r in row["reasons"]] if rows_there else ["it is not an open systems pool"]
-            plan["flags"].append("host's volumes are on %s pool %s, which was not chosen: %s" % (
-                home + ("; ".join(why) or "another pool ranked higher",)))
-        for port_id in sorted({p for path in new_paths for p in path["port_ids"]}):
+            plan["flags"].append("%s volumes are on %s pool %s, which was not chosen: %s" % (
+                (whose,) + home + ("; ".join(why) or "another pool ranked higher",)))
+        for port_id in sorted({p for s in servers for path in s["new_paths"] for p in path["port_ids"]}):
             plan["flags"] += ["%s port %s: %s" % (name, port_id, f) for f in rows[port_id]["flags"]]
-        if len({h["fabric"] for h in host["hbas"]}) < 2:
-            plan["flags"].append("host has HBAs on one fabric only, so a fabric outage cuts access")
-        if len({rows[p]["ctl"] for p in chosen if p in rows}) < 2:
-            plan["flags"].append("all paths use one controller")
+        if request["os_type"] != "VMware" and len({s["name"] for s in servers} | {n for v in volumes for n in v["attached_to"]}) > 1:
+            plan["flags"].append("several hosts will share these volumes, which corrupts data unless they use a cluster file system")
+        for host in hosts:
+            prefix = "host" if len(hosts) == 1 else host["name"]
+            if len({h["fabric"] for h in host["hbas"]}) < 2:
+                plan["flags"].append("%s has HBAs on one fabric only, so a fabric outage cuts access" % prefix)
+            if len({rows[p]["ctl"] for p in chosen[host["name"]] if p in rows}) < 2:
+                plan["flags"].append("all paths use one controller" if len(hosts) == 1 else "%s: all paths use one controller" % prefix)
         break
 
     plan["checksum"] = plan_checksum(plan)
@@ -544,24 +673,39 @@ def plan_text(plan):
     request, out = plan["request"], []
     volumes = request["volumes"]
     if plan["ok"]:
-        pool, server = plan["pool"], plan["server"]
-        out += [
-            "PLAN: %d x %d GB for %s on %s, pool %s (%s)" % (
-                len(plan["volumes"]), volumes["capacity_gb"], server["name"], plan["array"]["name"],
-                pool["pool_id"], pool["pool_name"]),
-            "  Volumes: %s" % ", ".join(v["name"] for v in plan["volumes"]),
-            "  Pool use: %s%% now, up to %s%% once the volumes are full" % (pool["used_pct"], pool["used_after_pct"]),
-            "  Why this pool: %s" % ("it already holds this host's volumes" if pool["holds_host_volumes"] else "best ranked"),
-            "  Busiest parity group: %s. Processor: %s" % (_show(pool["busy_pct"], "%"), _show(pool["mpb_busy_pct"], "%")),
-            "  Server: %s" % ("already registered" if server["exists"] else "will be registered as %s" % server["os_type"]),
-        ]
-        for path in server["new_paths"]:
-            out.append("  New path: %s on %s to %s" % (path["hba_wwn"], path["fabric"], ", ".join(path["port_ids"])))
-        if not server["new_paths"]:
-            out.append("  Paths: the host already has enough, so zoning is not changed")
+        pool, servers = plan["pool"], plan["servers"]
+        who = servers[0]["name"] if len(servers) == 1 else "%d hosts" % len(servers)
+        where = "%s, pool %s (%s)" % (plan["array"]["name"], pool["pool_id"], pool["pool_name"])
+        if plan["existing_volumes"]:
+            out.append("PLAN: give %s access to %d existing volumes on %s. No volume is created." % (who, len(plan["volumes"]), where))
+            for v in plan["volumes"]:
+                out.append("  Volume: %s (volume ID %s, %d GB), attached to %s%s" % (
+                    v["name"], v["id"], v["capacity_mib"] // GIB_IN_MIB, ", ".join(v["attached_to"]) or "no server yet",
+                    " at LUN %s" % ", ".join(map(str, v["luns"])) if v["luns"] else ""))
+        else:
+            out += [
+                "PLAN: %d x %d GB for %s on %s" % (len(plan["volumes"]), volumes["capacity_gb"], who, where),
+                "  Volumes: %s" % ", ".join(v["name"] for v in plan["volumes"]),
+                "  Pool use: %s%% now, up to %s%% once the volumes are full" % (pool["used_pct"], pool["used_after_pct"]),
+                "  Why this pool: %s" % (
+                    "best ranked" if not pool["holds_host_volumes"]
+                    else "it already holds %s volumes" % ("this host's" if len(servers) == 1 else "these hosts'")),
+            ]
+        out.append("  Busiest parity group: %s. Processor: %s" % (_show(pool["busy_pct"], "%"), _show(pool["mpb_busy_pct"], "%")))
+        if len(servers) > 1:
+            out.append("  Every host below gets every volume.")
+        for server in servers:
+            out.append("  Server %s: %s" % (
+                server["name"], "already registered" if server["exists"] else "will be registered as %s" % plan["os_type"]))
+            out += ["    New path: %s on %s to %s" % (path["hba_wwn"], path["fabric"], ", ".join(path["port_ids"]))
+                    for path in server["new_paths"]]
+            if not server["new_paths"]:
+                out.append("    Paths: already has enough, so its zoning is not changed")
         for fabric, zones in sorted(plan["zones"].items()):
             out += ["  New zone on %s: %s" % (fabric, z["name"]) for z in zones]
         out.append("  Expires: %s" % plan["expires_at"])
+    elif volumes.get("existing"):
+        out.append("NOT POSSIBLE: %s could not be given to the hosts. Nothing will be changed." % ", ".join(volume_names(volumes)))
     else:
         out.append("NO PLACEMENT FOUND for %s x %s GB. Nothing will be changed." % (
             volumes["count"], volumes["capacity_gb"]))
@@ -585,26 +729,59 @@ def plan_text(plan):
 
 
 def find_gaps(plan, servers, volumes):
-    """Compare the array with the plan after a run. Empty means everything is in place."""
-    gaps = []
-    server = next((s for s in servers if (s.get("nickname") or s.get("nick_name")) == plan["server"]["name"]), None)
-    if not server:
-        return ["server %s is missing" % plan["server"]["name"]]
-    have = {normalize_wwn(p["hba_wwn"]): set(p.get("port_ids") or [])
-            for p in server.get("paths") or [] if p.get("hba_wwn")}
-    for path in plan["server"]["new_paths"]:
-        missing = sorted(set(path["port_ids"]) - have.get(path["hba_wwn"], set()))
-        if missing:
-            gaps.append("%s has no path to %s" % (path["hba_wwn"], ", ".join(missing)))
+    """Compare the array with the plan after a run. Empty means everything is in place.
+
+    volumes come from reading each one by its ID, because only that reply lists LUNs.
+    """
+    gaps, ids, new_ports = [], {}, {}
+    for wanted in plan["servers"]:
+        server = next((s for s in servers if (s.get("nickname") or s.get("nick_name")) == wanted["name"]), None)
+        if not server:
+            gaps.append("server %s is missing" % wanted["name"])
+            continue
+        ids[wanted["name"]] = server["id"]
+        have = {normalize_wwn(p["hba_wwn"]): set(p.get("port_ids") or [])
+                for p in server.get("paths") or [] if p.get("hba_wwn")}
+        for path in wanted["new_paths"]:
+            missing = sorted(set(path["port_ids"]) - have.get(path["hba_wwn"], set()))
+            new_ports.setdefault(wanted["name"], set()).update(set(path["port_ids"]) - set(missing))
+            if missing:
+                gaps.append("%s: %s has no path to %s" % (wanted["name"], path["hba_wwn"], ", ".join(missing)))
     for wanted in plan["volumes"]:
         matches = [v for v in volumes if v.get("nickname") == wanted["name"]]
         if len(matches) != 1:
-            gaps.append("volume %s: %d attached, expected 1" % (wanted["name"], len(matches)))
-        elif matches[0].get("pool_id") != plan["pool"]["pool_id"]:
-            gaps.append("volume %s is in pool %s" % (wanted["name"], matches[0].get("pool_id")))
-        elif matches[0].get("total_capacity_in_mb") != wanted["capacity_gb"] * GIB_IN_MIB:
-            gaps.append("volume %s is %s MiB" % (wanted["name"], matches[0].get("total_capacity_in_mb")))
+            gaps.append("volume %s: %d found, expected 1" % (wanted["name"], len(matches)))
+            continue
+        volume = matches[0]
+        attached = {x["server_id"] for x in volume.get("luns") or []}
+        missing = [name for name, server_id in ids.items() if server_id not in attached]
+        if missing:
+            gaps.append("volume %s is not attached to %s" % (wanted["name"], ", ".join(missing)))
+        for name in [n for n in ids if n not in missing]:
+            ports = {x["port_id"] for x in volume["luns"] if x["server_id"] == ids[name]}
+            hidden = sorted(new_ports.get(name, set()) - ports)
+            if hidden:
+                gaps.append("volume %s is attached to %s, but not through %s" % (wanted["name"], name, ", ".join(hidden)))
+        if volume.get("pool_id") != plan["pool"]["pool_id"]:
+            gaps.append("volume %s is in pool %s" % (wanted["name"], volume.get("pool_id")))
+        if volume.get("total_capacity_in_mb") != wanted["capacity_mib"]:
+            gaps.append("volume %s is %s MiB" % (wanted["name"], volume.get("total_capacity_in_mb")))
     return gaps
+
+
+def lun_report(volumes, servers):
+    """LUN IDs by volume, as {"lines": what each host got, "differ": shared volumes with more than one LUN ID}."""
+    names = {s["id"]: s.get("nickname") or s.get("nick_name") for s in servers}
+    lines, differ = [], []
+    for volume in volumes:
+        by_lun = {}
+        for x in volume.get("luns") or []:
+            by_lun.setdefault(x["lun"], set()).add(names.get(x["server_id"]) or "server ID %s" % x["server_id"])
+        lines.append("%s: %s" % (volume.get("nickname"), "; ".join(
+            "LUN %s on %s" % (lun, ", ".join(sorted(who))) for lun, who in sorted(by_lun.items())) or "not attached"))
+        if len(by_lun) > 1 and len({x["server_id"] for x in volume["luns"]}) > 1:
+            differ.append(volume.get("nickname"))
+    return {"lines": lines, "differ": differ}
 
 
 def step_failures(steps):
@@ -633,6 +810,9 @@ class FilterModule(object):
             "vsso_wwn": normalize_wwn,
             "vsso_volume_names": volume_names,
             "vsso_gaps": find_gaps,
+            "vsso_cannot_attach": cannot_attach,
+            "vsso_parse_hosts": parse_hosts,
+            "vsso_lun_report": lun_report,
             "vsso_failures": step_failures,
             "vsso_subscription_ok": subscription_ok,
             "vsso_reuse_aliases": reuse_aliases,

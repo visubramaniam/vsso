@@ -1,4 +1,5 @@
 ---
+# One host with new volumes. For a cluster, see request.cluster.example.yml.
 # ansible-playbook playbooks/plan.yml -e @request.example.yml --ask-vault-pass
 vsso_host_name: esx-01
 vsso_host_os: VMware

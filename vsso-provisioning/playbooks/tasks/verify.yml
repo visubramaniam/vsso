@@ -1,36 +1,50 @@
 ---
-- name: Read the server back
+- name: Read the servers back
   hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
     connection_info: "{{ vsso_connection }}"
     spec:
-      nickname: "{{ plan.server.name }}"
       include_details: true
-  register: final_server
+  register: final_servers
 
-- name: Read the attached volumes back
+# Only a read of one volume lists its LUNs.
+- name: Read the volumes and their LUNs back
   hitachivantara.vspone_block.vsp.hv_vsp_one_volume_facts:
     connection_info: "{{ vsso_connection }}"
     spec:
-      nickname: "{{ item.name }}"
-      server_id: "{{ vsso_server_id | int }}"
-  loop: "{{ plan.volumes }}"
+      volume_id: "{{ item.id }}"
+  loop: "{{ vsso_volumes }}"
   loop_control:
-    label: "{{ item.name }}"
+    label: "{{ item.nickname }}"
   register: final_volumes
 
 - name: Compare the array with the plan
   ansible.builtin.set_fact:
-    vsso_gaps: "{{ plan | vsso_gaps(final_server.ansible_facts.servers, attached) }}"
+    vsso_gaps: "{{ plan | vsso_gaps(final_servers.ansible_facts.servers, attached) }}"
+    vsso_luns: "{{ attached | vsso_lun_report(final_servers.ansible_facts.servers) }}"
   vars:
-    attached: "{{ final_volumes.results | map(attribute='ansible_facts.volumes') | flatten | list }}"
+    attached: "{{ final_volumes.results | map(attribute='ansible_facts.volumes') | flatten | select('mapping') | list }}"
 
-- name: Report the result
+- name: Show the LUN IDs
+  ansible.builtin.debug:
+    msg: "{{ vsso_luns.lines }}"
+
+- name: Check that every step finished
   ansible.builtin.assert:
     that: vsso_gaps | length == 0
     fail_msg: >-
       Not finished. {{ vsso_gaps | join('; ') }}.
       {{ 'The array said: ' ~ vsso_refused | join('; ') ~ '.' if vsso_refused else 'The array gave no reason.' }}
       Fix the cause, then run this again with the same plan.
+    quiet: true
+
+- name: Report the result
+  ansible.builtin.assert:
+    that: vsso_luns.differ | length == 0 or not vsso_require_same_lun | default(true) | bool
+    fail_msg: >-
+      Everything is attached, but not at the same LUN ID on every host: {{ vsso_luns.differ | join(', ') }}. VMware requires the
+      same ID, and a host may refuse to mount the datastore. Do not rescan the new hosts yet. The LUN IDs are listed above.
+      Running this again does not change them: detach these volumes from the new hosts only, then attach them in VSP 360 with
+      LUN Range Assignment set to the ID the other hosts use.
     success_msg: >-
       Done and read back from {{ plan.array.name }}: {{ plan.volumes | map(attribute='name') | join(', ') }}
-      in pool {{ plan.pool.pool_id }}, attached to {{ plan.server.name }}.
+      in pool {{ plan.pool.pool_id }}, attached to {{ plan.servers | map(attribute='name') | join(', ') }}.

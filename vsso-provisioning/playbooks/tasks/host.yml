@@ -1,0 +1,78 @@
+# Registers one host, with its WWNs and paths. provision.yml runs this for each host in the plan.
+- name: Find the server
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
+    connection_info: "{{ vsso_connection }}"
+    spec:
+      nickname: "{{ host.name }}"
+      include_details: true
+  register: before
+
+- name: Register the server
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server:
+    connection_info: "{{ vsso_connection }}"
+    state: present
+    spec:
+      nickname: "{{ host.name }}"
+      protocol: FC
+      os_type: "{{ plan.os_type }}"
+      os_type_options: "{{ plan.os_type_options | default(omit, true) }}"
+  when: before.ansible_facts.servers | selectattr('nickname', 'equalto', host.name) | list | length == 0
+  register: step_server
+
+- name: Read the server
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
+    connection_info: "{{ vsso_connection }}"
+    spec:
+      nickname: "{{ host.name }}"
+      include_details: true
+  register: after
+
+- name: Check that the server exists
+  ansible.builtin.assert:
+    that: matches | length == 1
+    fail_msg: "Server {{ host.name }} was not registered. No volume was attached. {{ [step_server] | vsso_failures | join('; ') }}"
+    quiet: true
+  vars:
+    matches: "{{ after.ansible_facts.servers | selectattr('nickname', 'equalto', host.name) | list }}"
+
+- name: Note the server's ID and what it still needs
+  ansible.builtin.set_fact:
+    vsso_server_id: "{{ server.id }}"
+    vsso_server_ids: "{{ vsso_server_ids + [server.id | int] }}"
+    vsso_new_hbas: "{{ host.hbas | difference(have) }}"
+    vsso_new_paths: >-
+      {%- set out = [] -%}
+      {%- for p in host.new_paths -%}
+      {%- set current = server.paths | default([], true) | selectattr('hba_wwn', 'equalto', p.hba_wwn)
+          | map(attribute='port_ids') | flatten | list -%}
+      {%- set todo = p.port_ids | difference(current) -%}
+      {%- if todo -%}{%- set _ = out.append({'hba_wwn': p.hba_wwn, 'port_ids': todo}) -%}{%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+  vars:
+    server: "{{ after.ansible_facts.servers | selectattr('nickname', 'equalto', host.name) | first }}"
+    have: "{{ server.paths | default([], true) | map(attribute='hba_wwn') | select | map('vsso_wwn') | list }}"
+
+- name: Add the host's WWNs
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server:
+    connection_info: "{{ vsso_connection }}"
+    state: add_hba
+    spec:
+      server_id: "{{ vsso_server_id | int }}"
+      hbas: "{{ vsso_new_hbas | map('vsso_hba') | list }}"
+  when: vsso_new_hbas | length > 0
+  register: step_hbas
+
+- name: Add the host's paths
+  hitachivantara.vspone_block.vsp.hv_vsp_one_server:
+    connection_info: "{{ vsso_connection }}"
+    state: add_path
+    spec:
+      server_id: "{{ vsso_server_id | int }}"
+      paths: "{{ vsso_new_paths }}"
+  when: vsso_new_paths | length > 0
+  register: step_paths
+
+- name: Keep the reasons the array gave for anything it refused
+  ansible.builtin.set_fact:
+    vsso_refused: "{{ vsso_refused + [step_server, step_hbas, step_paths] | vsso_failures | map('regex_replace', '^', host.name ~ ': ') | list }}"
