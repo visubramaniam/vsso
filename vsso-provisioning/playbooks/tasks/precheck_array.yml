@@ -44,33 +44,38 @@
   ansible.builtin.assert:
     that:
       - system.ansible_facts.storage_system.serial_number | string == plan.array.serial
+      # Volumes that were already there must be the same ones, by ID, and none may be missing.
+      - not plan.existing_volumes or vsso_missing | length == 0
+      - not plan.existing_volumes or vsso_existing | map(attribute='id') | sort == plan.volumes | map(attribute='id') | sort
       - pool.pool_status in ['NORMAL', 'POLN']
+      # The pool's limits matter only if there is something left to create.
       - >-
-        100 * (pool.total_pool_capacity_mb - pool.available_volume_capacity_mb + new_mib) / pool.total_pool_capacity_mb
+        vsso_missing | length == 0 or 100 * (pool.total_pool_capacity_mb - pool.available_volume_capacity_mb + new_mib) / pool.total_pool_capacity_mb
         <= vsso_policy.pool_used_limit_pct | float
-      - pool | vsso_subscription_ok(new_mib | int)
+      - vsso_missing | length == 0 or pool | vsso_subscription_ok(new_mib | int)
       - vsso_existing | map(attribute='nickname') | unique | length == vsso_existing | length
       - vsso_existing | rejectattr('pool_id', 'equalto', plan.pool.pool_id) | list | length == 0
-      - vsso_existing | rejectattr('total_capacity_in_mb', 'equalto', wanted_mib) | list | length == 0
+      - sizes | difference(planned_sizes) | length == 0
     fail_msg: >-
       Nothing was changed. The array differs from the plan: check its serial number, the pool's status, free space and subscription limit,
-      and whether other volumes now use the planned names. Then make a new plan.
+      and the volumes with the planned names. Then make a new plan.
     quiet: true
   vars:
     pool: "{{ [pools.ansible_facts.storage_pool] | flatten | selectattr('pool_id', 'equalto', plan.pool.pool_id) | first }}"
-    wanted_mib: "{{ plan.request.volumes.capacity_gb * 1024 }}"
-    new_mib: "{{ vsso_missing | length * plan.request.volumes.capacity_gb * 1024 }}"
+    sizes: "{{ vsso_existing | map(attribute='nickname') | zip(vsso_existing | map(attribute='total_capacity_in_mb')) | map('join', '=') | list }}"
+    planned_sizes: "{{ plan.volumes | map(attribute='name') | zip(plan.volumes | map(attribute='capacity_mib')) | map('join', '=') | list }}"
+    new_mib: "{{ vsso_missing | map(attribute='capacity_mib') | sum }}"
 
 # A volume needs data reduction sharing and capacity saving to be attached, and sharing cannot be turned on later.
 - name: Check that volumes already there can be attached
   ansible.builtin.assert:
     that: unusable | length == 0
     fail_msg: >-
-      Nothing was changed. {{ plan.array.name }} cannot attach {{ names | join(', ') }}, made without capacity saving.
-      If they hold nothing you need, delete them, then run this again with the same plan and they will be made correctly.
+      Nothing was changed. {{ plan.array.name }} cannot attach {{ names | join(', ') }}, made without capacity saving or data
+      reduction sharing. If they hold nothing you need, delete them, then run this again with the same plan and they will be made correctly.
     quiet: true
   vars:
     unusable: >-
-      {{ vsso_existing | rejectattr('number_of_connecting_servers')
-         | selectattr('capacity_saving', 'equalto', 'DISABLE') | list }}
+      {{ (vsso_existing if plan.existing_volumes else vsso_existing | rejectattr('number_of_connecting_servers') | list)
+         | vsso_cannot_attach }}
     names: "{%- set out = [] -%}{%- for v in unusable -%}{%- set _ = out.append(v.nickname ~ ' (volume ID ' ~ v.id ~ ')') -%}{%- endfor -%}{{ out }}"

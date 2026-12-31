@@ -6,15 +6,43 @@ Ansible makes every change. VSP 360 is only read.
 The starting cluster is two similar arrays, ARRAY-B85-1 and ARRAY-B85-2, in the same data center. All names, serials and
 addresses in this folder are examples.
 
-**Status:** tested against fake arrays, fake switches and trimmed real VSP 360 replies. On a real VSP One Block 85 and real
-switches, zoning, host registration and volume creation have worked. Attaching volumes has not yet, and Automation Platform has not been tried.
+**Status:** one host with new volumes has worked from start to finish on a real VSP One Block 85 and real switches. Requests with
+several hosts, and adding hosts to existing volumes, have only been tested against fake arrays and switches. Automation Platform has
+not been tried.
 
 ## How it works
 
 1. `playbooks/plan.yml` reads the arrays and VSP 360 and picks a placement. It changes nothing.
 2. A person reads the plan. It lists the choice, anything to check, and why each other pool and port was passed over.
-3. `playbooks/apply.yml` checks again, then zones the host, registers it, creates the volumes, attaches them and reads
+3. `playbooks/apply.yml` checks again, then zones the hosts, registers them, creates the volumes, attaches them and reads
    everything back. If it stops partway, run it again with the same plan and it finishes only what is missing.
+
+## Requests
+
+| To | Use |
+|---|---|
+| Give one host new volumes | `request.example.yml` |
+| Give several hosts, such as an ESXi cluster, the same new volumes | `request.cluster.example.yml` |
+| Add hosts to volumes that already exist | `request.cluster.example.yml` with `vsso_use_existing_volumes: true` |
+
+`vsso_hosts` lists each host with its WWNs and fabrics. It replaces `vsso_host_name` and `vsso_host_hbas`, which still work for one
+host. All hosts in a request use one operating system type, and every host gets every volume.
+
+With `vsso_use_existing_volumes`, the volumes are found by name and nothing is created. They must all exist, in one pool of one
+array. The plan shows each volume's ID, its size and the hosts that already have it: check that these are the right volumes, because
+every added host can write to them. List only the new hosts, or the whole cluster. Hosts that already have the volumes are left
+as they are. Pool limits are shown but do not stop the plan, because no space is used.
+
+### LUN IDs
+
+VMware requires a shared volume to have the same LUN ID on every host. The array chooses the IDs, and the interface these
+playbooks use cannot ask for one. So the volumes are attached in one order to all hosts, starting from the IDs in use today. New hosts
+without other volumes should then get matching IDs. That is what the first real host got, but Hitachi does not document it as a rule.
+
+- The plan warns when IDs are likely to differ, as when a host already has other volumes.
+- Apply reads the IDs back, lists them, and fails if a shared volume has more than one. `vsso_require_same_lun: false` turns that off.
+- To correct a difference, detach the volumes from the new hosts only and attach them in VSP 360,
+  setting LUN Range Assignment to the ID the other hosts use. This has not been tried here.
 
 ## Selection rules
 
@@ -23,7 +51,7 @@ switches, zoning, host registration and volume creation have worked. Attaching v
 | Pool, leave out | Mainframe or excluded, wrong drive type, over the space limit, over the pool's own subscription limit, busiest parity group or processor over its limit, or stale load data |
 | Pool, choose | The pool that already holds all of the host's volumes, then least used once the new volumes are full, then least busy parity group, then least busy processor |
 | Port, leave out | Not a Fibre Channel target, NVMe, link down, LUN security off, no fabric listed, or over the transfer or WWN limit |
-| Port, choose | Not already used by another WWN of the same host, then fewest WWNs, then spread over controllers and channel boards, then lowest transfer rate |
+| Port, choose | Not already used by another WWN of the same host, then fewest WWNs, then spread over controllers and channel boards, then lowest transfer rate. Each host in a request counts toward the next one's choice |
 
 Three settings in `inventory/group_vars/all/policy.yml` change how pools and ports are ranked:
 
@@ -98,7 +126,7 @@ Give requesters access to the workflow only. Anyone who can launch "VSSO apply" 
 - Each host WWN gets its own new zone. The existing peer zones are not changed. Set `vsso_zoning_enabled: false` to leave
   zoning to someone else.
 - Odd CL port numbers belong to controller 1 and even ones to controller 2. `vsso_port_layout` overrides this.
-- The host is either new or already registered as a server on the array under the same name.
+- Each host is either new or already registered as a server on the array under the same name.
 
 ## Adding an array later
 

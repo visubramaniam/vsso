@@ -1,5 +1,5 @@
 ---
-# Carries out an approved plan: zone, register the host, create volumes, attach, read back.
+# Carries out an approved plan: zone, register the hosts, create volumes, attach, read back.
 # Safe to run again with the same plan: finished steps are recognised and skipped.
 - name: Check the plan
   hosts: localhost
@@ -65,7 +65,7 @@
     - name: Check the switch
       ansible.builtin.import_tasks: tasks/precheck_switch.yml
 
-- name: Zone the host
+- name: Zone the hosts
   hosts: vsso_target_switches
   gather_facts: false
   any_errors_fatal: true
@@ -82,7 +82,7 @@
   vars:
     plan: "{{ hostvars['localhost'].plan }}"
   tasks:
-    - name: Register the host, then create and attach volumes
+    - name: Register the hosts, then create and attach volumes
       ansible.builtin.import_tasks: tasks/provision.yml
     - name: Read everything back
       ansible.builtin.import_tasks: tasks/verify.yml

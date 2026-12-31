@@ -86,7 +86,7 @@ class Lab(object):
     def plan(self):
         return json.loads(self.plan_file.read_text())
 
-    def run(self, playbook, **extra):
+    def run(self, playbook, request="request.example.yml", **extra):
         overlay = self.folder / "overlay.json"
         group = {"vsso_arrays": {"hosts": {"ARRAY-B28-1": {}}}} if self.mixed else {}
         overlay.write_text(json.dumps({"all": {"hosts": self.hosts, "children": group}}))
@@ -97,7 +97,7 @@ class Lab(object):
                    no_proxy="localhost", PYTHONWARNINGS="ignore")
         done = subprocess.run(
             [os.path.join(os.path.dirname(sys.executable), "ansible-playbook"), "-i", "inventory/hosts.yml", "-i", str(overlay),
-             "playbooks/%s.yml" % playbook, "-e", "@request.example.yml", "-e", "@%s" % variables],
+             "playbooks/%s.yml" % playbook, "-e", "@" + request, "-e", "@%s" % variables],
             cwd=ROOT, env=env, capture_output=True, text=True)
         assert not re.search("s3cret|pw-9f3k", done.stdout + done.stderr)
         done.text = " ".join((done.stdout + done.stderr).split())
@@ -254,8 +254,8 @@ def test_pool_filled_since_the_plan(planned):
 
 
 @pytest.mark.parametrize("broken, message", [
-    ("attach", "0 attached, expected 1. The array said: esx01_ds001: Failed to attach servers to volume: ['The specified volume"),
-    ("path", "The array said: Error validating existing paths: the port is not available. Fix the cause")])
+    ("attach", "volume esx01_ds001 is not attached to esx-01; volume esx01_ds002 is not attached to esx-01. The array said: esx01_ds001: Failed to attach servers to volume: ['The specified volume"),
+    ("path", "The array said: esx-01: Error validating existing paths: the port is not available. Fix the cause")])
 def test_silent_module_failure_is_caught(planned, broken, message):
     lab = planned
     lab.change(lambda s: s.update(fail=[broken]))
@@ -266,7 +266,7 @@ def test_silent_module_failure_is_caught(planned, broken, message):
 
 def existing_volumes(**values):
     volumes = [dict({"id": 200 + i, "nickname": "esx01_ds00%d" % (i + 1), "pool_id": 0, "total_capacity_in_mb": 512000,
-                     "capacity_saving": "DISABLE", "is_data_reduction_share_enabled": False, "servers": []}, **values) for i in range(2)]
+                     "capacity_saving": "DISABLE", "is_data_reduction_share_enabled": False, "servers": [], "luns": []}, **values) for i in range(2)]
     return lambda s: s["arrays"]["a2"].update(volumes=volumes)
 
 
@@ -345,7 +345,7 @@ def test_second_request_stays_with_the_hosts_volumes(planned):
     ok(lab.run("plan", vsso_volume_base_name="esx01_log"))
     plan = lab.plan()
     assert plan["array"]["name"] == "ARRAY-B85-2" and plan["pool"]["holds_host_volumes"]
-    assert not plan["server"]["new_paths"]
+    assert not plan["servers"][0]["new_paths"]
     ok(lab.run("plan", vsso_volume_base_name="esx01_log", vsso_keep_host_together=False))
     assert lab.plan()["array"]["name"] == "ARRAY-B85-1"
 
@@ -355,7 +355,7 @@ def test_ports_balanced_by_volumes(lab):
     lab.change(lambda s: s["arrays"]["a2"].update(host_groups=luns))
     ok(lab.run("plan", vsso_port_balance="volumes", vsso_paths_per_hba=1))
     plan = lab.plan()
-    assert plan["server"]["new_paths"][0]["port_ids"] == ["CL2-A"]
+    assert plan["servers"][0]["new_paths"][0]["port_ids"] == ["CL2-A"]
     assert {r["port_id"]: r["lun_count"] for r in plan["considered_ports"]}["CL1-A"] == 9
 
 
@@ -363,3 +363,76 @@ def test_subscription_filled_since_the_plan(planned):
     planned.change(lambda s: s["arrays"]["a2"]["pools"][0].update(virtual_volume_capacity_rate=100, total_located_capacity_mb=45 * TB))
     failed(planned.run("apply", vsso_approved=True), "The array differs from the plan")
     assert planned.read()["calls"] == []
+
+
+CLUSTER = "request.cluster.example.yml"
+
+
+def luns(array):
+    """Every LUN ID of each volume, by server ID."""
+    return {v["nickname"]: {x["server_id"]: x["lun"] for x in v["luns"]} for v in array["volumes"]}
+
+
+def test_cluster_gets_shared_volumes(lab):
+    text = ok(lab.run("plan", CLUSTER, vsso_paths_per_hba=1)).text
+    assert "2 x 500 GB for 3 hosts" in text
+    assert "LUN 1 on esx-01, esx-02, esx-03" in ok(lab.run("apply", CLUSTER, vsso_approved=True)).text
+    state = lab.read()
+    a2 = state["arrays"]["a2"]
+    assert [s["nickname"] for s in a2["servers"]] == ["esx-01", "esx-02", "esx-03"] and all(len(s["paths"]) == 2 for s in a2["servers"])
+    assert luns(a2) == {"cluster01_ds001": {1: 0, 2: 0, 3: 0}, "cluster01_ds002": {1: 1, 2: 1, 3: 1}}
+    assert all(len(s["cfgs"]["prod"]) == 4 for s in state["switches"].values())
+    ok(lab.run("apply", CLUSTER, vsso_approved=True))
+    assert lab.read()["arrays"] == state["arrays"], "running it again changes nothing"
+
+
+def test_hosts_join_a_host_that_has_the_volumes(planned):
+    lab = planned
+    ok(lab.run("apply", vsso_approved=True))
+    before = lab.read()["arrays"]["a2"]
+    lab.change(lambda s: s["arrays"]["a2"]["volumes"].append(dict(before["volumes"][0], id=900, nickname="old_esx01_ds001", luns=[], servers=[])))
+    joining = dict(vsso_use_existing_volumes=True, vsso_volume_base_name="esx01_ds", vsso_volume_capacity_gb="")
+    text = ok(lab.run("plan", CLUSTER, **joining)).text
+    assert "give 3 hosts access to 2 existing volumes on ARRAY-B85-2" in text and "attached to esx-01 at LUN 1" in text
+    ok(lab.run("apply", CLUSTER, vsso_approved=True))
+    after = lab.read()["arrays"]["a2"]
+    assert after["servers"][0] == before["servers"][0] and len(after["volumes"]) == 3
+    assert luns(after) == {"esx01_ds001": {1: 0, 2: 0, 3: 0}, "esx01_ds002": {1: 1, 2: 1, 3: 1}, "old_esx01_ds001": {}}
+
+
+def test_replaced_volume_stops_before_any_change(planned):
+    lab = planned
+    ok(lab.run("apply", vsso_approved=True))
+    ok(lab.run("plan", CLUSTER, vsso_use_existing_volumes=True, vsso_volume_base_name="esx01_ds"))
+    lab.change(lambda s: (s["arrays"]["a2"]["volumes"][0].update(id=555), s.update(calls=[])))
+    failed(lab.run("apply", CLUSTER, vsso_approved=True), "The array differs from the plan")
+    assert lab.read()["calls"] == []
+
+
+def test_missing_volumes_cannot_be_joined(lab):
+    done = lab.run("plan", CLUSTER, vsso_use_existing_volumes=True)
+    failed(done, "These hosts cannot be given these volumes")
+    assert "has a volume named cluster01_ds001, cluster01_ds002" in done.text
+
+
+def test_different_lun_ids_are_a_failure(lab):
+    def occupy(state):
+        array = state["arrays"]["a2"]
+        array["servers"].append({"id": 1, "nickname": "esx-02", "protocol": "FC", "os_type": "VMware", "paths": []})
+        array["volumes"].append({"id": 50, "nickname": "boot", "pool_id": 0, "total_capacity_in_mb": 1024, "servers": [1], "capacity_saving": "COMPRESSION",
+                                 "is_data_reduction_share_enabled": True, "luns": [{"lun": 0, "port_id": "CL1-A", "server_id": 1}]})
+    lab.change(occupy)
+    assert "esx-02 already has other volumes, so LUN IDs may differ" in ok(lab.run("plan", CLUSTER)).text
+    failed(lab.run("apply", CLUSTER, vsso_approved=True), "not at the same LUN ID on every host: cluster01_ds001, cluster01_ds002")
+    ok(lab.run("apply", CLUSTER, vsso_approved=True, vsso_require_same_lun=False))
+
+
+def test_both_ways_of_naming_hosts_is_an_error(lab):
+    failed(lab.run("plan", CLUSTER, vsso_host_name="esx-09"), "Use either vsso_hosts or vsso_host_name")
+
+
+def test_volume_that_cannot_be_read_leaves_the_array_out(lab):
+    lab.change(existing_volumes())
+    lab.change(lambda s: s.update(fail=["read"]))
+    done = ok(lab.run("plan"))
+    assert lab.plan()["array"]["name"] == "ARRAY-B85-1" and "exists, but could not be read" in done.text
