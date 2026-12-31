@@ -1,5 +1,6 @@
 ---
-# These modules report some failures as a comment and still succeed, so verify.yml reads everything back.
+# These modules report some failures in their reply and still succeed, so the replies are kept and verify.yml reads
+# everything back.
 - name: Find the server
   hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
     connection_info: "{{ vsso_connection }}"
@@ -18,6 +19,7 @@
       os_type: "{{ plan.server.os_type }}"
       os_type_options: "{{ plan.server.os_type_options | default(omit, true) }}"
   when: before.ansible_facts.servers | selectattr('nickname', 'equalto', plan.server.name) | list | length == 0
+  register: step_server
 
 - name: Read the server
   hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
@@ -30,7 +32,7 @@
 - name: Check that the server exists
   ansible.builtin.assert:
     that: matches | length == 1
-    fail_msg: "Server {{ plan.server.name }} was not registered. No volume was created."
+    fail_msg: "Server {{ plan.server.name }} was not registered. No volume was created. {{ [step_server] | vsso_failures | join('; ') }}"
     quiet: true
   vars:
     matches: "{{ after.ansible_facts.servers | selectattr('nickname', 'equalto', plan.server.name) | list }}"
@@ -60,6 +62,7 @@
       server_id: "{{ vsso_server_id | int }}"
       hbas: "{{ vsso_new_hbas | map('vsso_hba') | list }}"
   when: vsso_new_hbas | length > 0
+  register: step_hbas
 
 - name: Add the host's paths
   hitachivantara.vspone_block.vsp.hv_vsp_one_server:
@@ -69,6 +72,7 @@
       server_id: "{{ vsso_server_id | int }}"
       paths: "{{ vsso_new_paths }}"
   when: vsso_new_paths | length > 0
+  register: step_paths
 
 # One call per volume, so a second run creates only the ones that are missing.
 - name: Create volumes
@@ -80,10 +84,13 @@
       pool_id: "{{ plan.pool.pool_id }}"
       volume_name:
         base_name: "{{ item.name }}"
-      capacity_saving: "{{ vsso_capacity_saving | default(omit, true) }}"
+      # A VSP One Block 85 attaches only volumes with both of these. Sharing cannot be turned on later.
+      capacity_saving: "{{ vsso_capacity_saving | default('compression', true) }}"
+      is_data_reduction_share_enabled: true
   loop: "{{ vsso_missing }}"
   loop_control:
     label: "{{ item.name }}"
+  register: step_create
 
 - name: Read volume IDs and attachments
   hitachivantara.vspone_block.vsp.hv_vsp_one_volume_facts:
@@ -107,3 +114,8 @@
        | selectattr('nickname', 'in', plan.volumes | map(attribute='name') | list) | list }}
   loop_control:
     label: "{{ item.nickname }}"
+  register: step_attach
+
+- name: Keep the reasons the array gave for anything it refused
+  ansible.builtin.set_fact:
+    vsso_refused: "{{ [step_server, step_hbas, step_paths, step_create, step_attach] | vsso_failures }}"
