@@ -33,7 +33,7 @@
     },
     {
       "question_name": "VSM",
-      "question_description": "The virtual storage machine to place the volumes in: its virtual serial number, or a name from the settings. Enter none for the array itself",
+      "question_description": "The virtual storage machine to place the volumes in: its virtual serial number, its resource group name on an array, or a name from the settings. Enter none for the array itself",
       "required": true,
       "type": "text",
       "variable": "vsso_vsm",

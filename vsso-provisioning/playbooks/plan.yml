@@ -8,6 +8,46 @@
     - name: Read the request
       ansible.builtin.import_tasks: tasks/request.yml
 
+# Only when the request gives a VSM by a name that is not in vsso_vsms. It is then the name of a resource group on the arrays.
+- name: Read resource group names
+  hosts: vsso_arrays
+  gather_facts: false
+  tasks:
+    - name: Read this array's resource groups
+      when: vsm is mapping and not vsm.serial
+      vars:
+        vsm: "{{ hostvars['localhost'].vsso_request.vsm }}"
+      block:
+        - name: Read resource groups
+          hitachivantara.vspone_block.vsp.hv_resource_group_facts:
+            connection_info: "{{ vsso_connection }}"
+          register: named_groups
+
+        - name: Keep them
+          ansible.builtin.set_fact:
+            vsso_resource_groups: "{{ named_groups.ansible_facts.resource_groups }}"
+      rescue:
+        # The next play reads every array again and says what is wrong with this one.
+        - name: Leave this array out of the search
+          ansible.builtin.set_fact:
+            vsso_resource_groups: []
+
+- name: Find the VSM by name
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Look up the VSM's serial number
+      ansible.builtin.set_fact:
+        vsso_request: "{{ vsso_request | combine({'vsm': found}) }}"
+      when: vsso_request.vsm is mapping and not vsso_request.vsm.serial
+      vars:
+        names: "{{ groups['vsso_arrays'] }}"
+        found: >-
+          {{ vsso_request.vsm | vsso_name_vsm(dict(names | zip(names | map('extract', hostvars, 'vsso_resource_groups') | map('default', []))),
+                                              dict(names | zip(names | map('extract', hostvars, 'vsso_serial'))),
+                                              vsso_vsms | default({}, true), vsso_virtual_ldev_ranges | default('')) }}
+
 - name: Read the arrays
   hosts: vsso_arrays
   gather_facts: false

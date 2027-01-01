@@ -114,6 +114,7 @@ the answers. The plan and the approval then work as before. Someone who requests
 
 The portal run ends as soon as the workflow has started, and shows its number and address. It does not wait for the plan, so a plan that
 finds no placement shows only in Automation Platform. Mistakes in the form, such as a bad WWN, show in the portal at once.
+A misspelled VSM name shows in the plan, because only the arrays know the names.
 
 The workflow is listed as started by `vsso-portal`. The plan job's "Show who asked" step names the person who filled in the form.
 
@@ -126,7 +127,7 @@ The plan should then list those volumes and hosts with nothing left to add. You 
 
 - The workflow carries the plan from the plan job to the apply job. Apply checks that it is unchanged and less than 4 hours old.
 - One request runs at a time. A second one waits until the first is approved, denied or timed out after 4 hours.
-- **VSM** on the form takes a virtual serial number, a name from `vsm.yml`, or `none`. A VSM that is not in `vsm.yml` also needs
+- **VSM** on the form takes a virtual serial number, the VSM's resource group name on an array, a name from `vsm.yml`, or `none`. A VSM that is not in `vsm.yml` also needs
   **Virtual LDEV ranges**, one line for each of its arrays. After you add or change a VSM in `vsm.yml`, run the setup again.
 - The limits on the form start from the values in `inventory.local` and override them for that request.
 - If apply stops partway, fix the cause and relaunch that **VSSO apply** job within the 4 hours. It has the same plan and finishes only what is missing.

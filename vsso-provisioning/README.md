@@ -48,6 +48,10 @@ vsso_virtual_ldev_ranges: |
   ARRAY-B85-2 0x2000-0x2FFF
 ```
 
+`vsso_vsm` also takes the name of the VSM's resource group, as `raidcom get resource` shows it. The plan looks that name up on the arrays to find
+the serial number. It only has to exist on one of them, because the same VSM can have another name on the next array. If a name stands for
+different VSMs, the plan stops and asks for the serial number. A name in `vsso_vsms` comes first.
+
 The plan reads the VSM's model from the arrays. The VSM must already exist on all of its arrays, and the ranges must not overlap. Use the same
 ranges for a VSM every time.
 

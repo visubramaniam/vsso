@@ -184,6 +184,7 @@ def find_vsm(name, vsms, ranges=None):
     """Return the checked definition of the VSM a request names, or None when it names none.
 
     name is a VSM in vsms, or the virtual serial number of any VSM. One that is not in vsms gets its model from the arrays.
+    Any other name can only be that of a resource group on an array. Its serial is then empty until name_vsm has looked it up.
     ranges comes with the request. It replaces the range in the definition for each array it lists.
     """
     given = _range_lines(ranges)
@@ -200,8 +201,9 @@ def find_vsm(name, vsms, ranges=None):
         if not known:
             vsms = {name: {"virtual_serial": serial}}
     elif name not in vsms:
-        raise AnsibleFilterError("vsso_vsms has no VSM named '%s'. It has: %s. Any other VSM can be given by its virtual serial number"
-                                 % (name, ", ".join(sorted(vsms)) or "none"))
+        if given or vsms:
+            return {"name": name, "model": "", "serial": "", "ranges": {}}
+        raise AnsibleFilterError("%s has no virtual LDEV ranges. Give them with the request in vsso_virtual_ldev_ranges" % name)
     spec, problems, ranges = dict(vsms[name] or {}), [], {}
     spec["virtual_ldev_ranges"] = dict(spec.get("virtual_ldev_ranges") or {}, **given)
     problems += ["%s is not a setting" % k for k in sorted(set(spec) - set(VSM_KEYS))]
@@ -226,6 +228,32 @@ def find_vsm(name, vsms, ranges=None):
     if problems:
         raise AnsibleFilterError("%s is not valid: %s" % (name, "; ".join(problems)))
     return {"name": name, "model": str(spec.get("virtual_model") or "").strip(), "serial": serial, "ranges": ranges}
+
+
+def name_vsm(vsm, resource_groups, serials, vsms=None, ranges=None):
+    """Return the checked VSM whose resource group has the name in a request, whichever array uses that name.
+
+    resource_groups and serials hold what each array reports, by array name. The VSM's groups on other arrays may have other names.
+    """
+    found, known = {}, []
+    for array, groups in sorted(resource_groups.items()):
+        for group in groups or []:
+            serial = str(group.get("virtual_serial_number") or "").strip()
+            virtual = serial not in ("", str(serials[array]))
+            if virtual:
+                known.append("%s on %s (%s)" % (group.get("name"), array, serial))
+            if group.get("name") == vsm["name"]:
+                found[array] = serial if virtual else ""
+    if not found:
+        raise AnsibleFilterError("no VSM is named '%s' in vsso_vsms or as a resource group on the arrays that answered. These have: %s"
+                                 % (vsm["name"], ", ".join(known) or "no VSM"))
+    if "" in found.values():
+        raise AnsibleFilterError("resource group %s on %s does not belong to a VSM"
+                                 % (vsm["name"], ", ".join(a for a, s in sorted(found.items()) if not s)))
+    if len(set(found.values())) > 1:
+        raise AnsibleFilterError("resource group %s stands for different VSMs: %s. Give the virtual serial number instead"
+                                 % (vsm["name"], ", ".join("%s on %s" % (s, a) for a, s in sorted(found.items()))))
+    return dict(find_vsm(next(iter(found.values())), vsms, ranges), name=vsm["name"])
 
 
 def _vsm_groups(vsm, resource_groups):
@@ -1404,6 +1432,7 @@ class FilterModule(object):
             "vsso_subscription_ok": subscription_ok,
             "vsso_reuse_aliases": reuse_aliases,
             "vsso_find_vsm": find_vsm,
+            "vsso_name_vsm": name_vsm,
             "vsso_vsm_reads": lambda groups, vsm: vsm_reads(vsm, groups),
             "vsso_vsm_unread": lambda groups, vsm, ldevs, count=0, also=(): vsm_unread(vsm, groups, ldevs, count, also),
             "vsso_vsm_spare_reads": lambda groups, vsm, name, ldevs, count=0: vsm_spare_reads(vsm, groups, name, ldevs, count),

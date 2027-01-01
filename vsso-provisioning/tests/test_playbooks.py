@@ -525,13 +525,13 @@ def test_vsm_without_free_ids_gets_them(lab):
         add_vsm(state)
         for address in ("a1", "a2"):
             group = state["arrays"][address]["resource_groups"][1]
-            group.update(ldevs=group["ldevs"][:1], host_groups=[])
+            group.update(ldevs=group["ldevs"][:1], host_groups=[], name="90001-VSPOneB85" if address == "a1" else "another name")
     lab.change(empty)
     ranges = "ARRAY-B85-1 0x1000-0x10FF\nARRAY-B85-2 0x2000-0x2FFF"
-    text = ok(lab.run("plan", vsso_vsm="90001", vsso_vsms={}, vsso_paths_per_hba=1, vsso_virtual_ldev_ranges=ranges)).text
+    text = ok(lab.run("plan", vsso_vsm="90001-VSPOneB85", vsso_vsms={}, vsso_paths_per_hba=1, vsso_virtual_ldev_ranges=ranges)).text
     assert "Unused IDs to add to the VSM first: LDEV 0x2001, LDEV 0x2002, host group 1 on CL1-A, host group 1 on CL2-B" in text
     lab.change(lambda s: s.update(fail=["add"]))
-    failed(lab.run("apply", vsso_approved=True), "No volume or host group was created. LDEV ID 0x2001 is not in VSM 90001; LDEV ID 0x2002 is not in VSM 90001")
+    failed(lab.run("apply", vsso_approved=True), "No volume or host group was created. LDEV ID 0x2001 is not in 90001-VSPOneB85; LDEV ID 0x2002 is not in 90001-VSPOneB85")
     half = lab.read()["arrays"]["a2"]
     assert len(half["ldevs"]) == 1 and not half["host_groups"] and half["lock"] is None
     lab.change(lambda s: s.update(fail=[]))
@@ -564,5 +564,6 @@ def test_hosts_join_volumes_in_a_vsm(vsm_planned):
     assert all(g["lun_paths"] == [{"ldev_id": 0x2000, "lun": 7}] for g in array["host_groups"])
 
 
-def test_undefined_vsm_stops_first(lab):
-    failed(lab.run("plan", vsso_vsm="VSM-9"), "vsso_vsms has no VSM named 'VSM-9'. It has: VSM-1")
+def test_unknown_vsm_name_stops_the_plan(lab):
+    lab.change(add_vsm)
+    failed(lab.run("plan", vsso_vsm="VSM-9"), "no VSM is named 'VSM-9' in vsso_vsms or as a resource group on the arrays that answered. These have: vsm on ARRAY-B85-1 (90001)")
