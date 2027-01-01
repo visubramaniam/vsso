@@ -2,7 +2,7 @@
 # Creates or updates everything VSSO needs in Automation Platform: project, execution environment, inventory, logins,
 # the request form, the plan and apply jobs, and the approval step between them. It starts none of them.
 # Run it on the computer that holds inventory.local, from the vsso-provisioning folder. See aap/README.md.
-#   ansible-playbook -i inventory.local/hosts.yml aap/setup.yml -e aap_ee_image=HUB/vsso-ee:1 --ask-vault-pass
+#   ansible-playbook -i inventory.local/hosts.yml aap/setup.yml -e aap_ee_image=PLATFORM/vsso-ee:1 --ask-vault-pass
 - name: Set up VSSO smart provisioning in Automation Platform
   hosts: localhost
   connection: local
@@ -32,7 +32,7 @@
         problems: "{{ settings | vsso_controller_problems(vault_vsso_arrays | default({}), vault_vsso_switches | default({})) }}"
 
     - name: Create the execution environment
-      awx.awx.execution_environment:
+      ansible.controller.execution_environment:
         name: "{{ aap_execution_environment }}"
         organization: "{{ aap_organization }}"
         image: "{{ aap_ee_image }}"
@@ -41,7 +41,7 @@
 
     # The project is not updated on launch, so the code changes only when someone syncs it.
     - name: Create the project and download the playbooks
-      awx.awx.project:
+      ansible.controller.project:
         name: "{{ aap_project }}"
         organization: "{{ aap_organization }}"
         scm_type: git
@@ -52,14 +52,14 @@
         update_project: true
 
     - name: Create the inventory
-      awx.awx.inventory:
+      ansible.controller.inventory:
         name: "{{ aap_inventory }}"
         organization: "{{ aap_organization }}"
         description: Copied from inventory.local by aap/setup.yml. Change it there and run the setup again.
         variables: "{{ settings.variables }}"
 
     - name: Create the arrays and switches
-      awx.awx.host:
+      ansible.controller.host:
         name: "{{ item.name }}"
         inventory: "{{ aap_inventory }}"
         variables: "{{ item.variables }}"
@@ -68,7 +68,7 @@
         label: "{{ item.name }}"
 
     - name: Group them
-      awx.awx.group:
+      ansible.controller.group:
         name: "{{ item.name }}"
         inventory: "{{ aap_inventory }}"
         variables: "{{ item.variables }}"
@@ -79,7 +79,7 @@
 
     # The logins are encrypted in the controller and given to a job only while it runs.
     - name: Create the login type
-      awx.awx.credential_type:
+      ansible.controller.credential_type:
         name: "{{ aap_logins }}"
         description: VSP 360, array and switch logins for VSSO provisioning
         kind: cloud
@@ -97,7 +97,7 @@
         injectors: "{{ lookup('ansible.builtin.file', 'login-injectors.json') | from_json }}"
 
     - name: Store the logins
-      awx.awx.credential:
+      ansible.controller.credential:
         name: "{{ aap_logins }}"
         organization: "{{ aap_organization }}"
         credential_type: "{{ aap_logins }}"
@@ -111,7 +111,7 @@
       no_log: true
 
     - name: Create the job templates
-      awx.awx.job_template:
+      ansible.controller.job_template:
         name: "{{ item.name }}"
         description: "{{ item.description }}"
         organization: "{{ aap_organization }}"
@@ -129,7 +129,7 @@
         label: "{{ item.name }}"
 
     - name: Create the workflow
-      awx.awx.workflow_job_template:
+      ansible.controller.workflow_job_template:
         name: VSSO smart provisioning
         description: Plan, approve, then zone, create and attach volumes
         organization: "{{ aap_organization }}"

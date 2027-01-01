@@ -194,10 +194,11 @@
         dest: "{{ vsso_plan_file }}"
         mode: "0600"
 
+    # As text, because a controller passes values on in a way that turns "50001" into a number and a time into a date.
     - name: Hand the plan to the next workflow step
       ansible.builtin.set_stats:
         data:
-          vsso_plan: "{{ vsso_plan }}"
+          vsso_plan: "{{ vsso_plan | to_json }}"
 
     - name: Stop if nothing fits
       ansible.builtin.assert:

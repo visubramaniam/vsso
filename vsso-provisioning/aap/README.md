@@ -3,8 +3,9 @@
 One form, one plan, one approval. A requester fills in the form, the plan job reads the arrays and VSP 360 and shows its choice,
 an approver reads it, and only then does the apply job change anything.
 
-Written for Ansible Automation Platform 2.5. **Status:** the setup has been run against the API of AWX 24.6.1, the open source
-version of the same controller, and the jobs against stand-in arrays and switches. The image has not been built, and nothing has run on a real controller yet.
+Written for Ansible Automation Platform 2.7. **Status:** the setup has been run against the API of AWX 24.6.1, the open source
+version of the controller, and the jobs on ansible-core 2.20 against stand-in arrays and switches. The image has not been built, and nothing
+has run on a real controller yet.
 
 | File | Purpose |
 |---|---|
@@ -36,36 +37,51 @@ out, follow the note in `execution-environment.yml` first.
 ```
 podman login registry.redhat.io
 ansible-builder build --container-runtime podman -f aap/execution-environment.yml -c /tmp/vsso-ee \
-  -t HUB/vsso-ee:1 --extra-build-cli-args="--platform linux/amd64"
+  -t PLATFORM/vsso-ee:1 --extra-build-cli-args="--platform linux/amd64"
 ```
 
-`HUB` is the address of your private automation hub. Keep the platform option on a Mac with Apple silicon, or the image will not start on
+`PLATFORM` is the address you open Automation Platform at, without `https://`. In 2.7, images and API calls both go through it. Keep the platform option on a Mac with Apple silicon, or the image will not start on
 an Intel or AMD controller. Use `docker` in place of `podman` if that is what you have.
 
 ### 2. Push it to your hub
 
 ```
-podman login HUB
-podman push HUB/vsso-ee:1
+podman login PLATFORM
+podman push PLATFORM/vsso-ee:1
 ```
 
-If the controller needs a login to pull from the hub, create a credential of type Container Registry in the controller first, and give its
-name to the setup as `aap_ee_registry_credential`.
+Log in with your Automation Platform user name and password, because tokens do not work here. If the platform uses a certificate your computer
+does not trust, add `--tls-verify=false` to both commands.
+
+If the controller needs a login to pull the image, create a credential of type Container Registry in the controller first, and give its
+name to the setup as `aap_ee_registry_credential`. Turn off its Verify SSL option if the certificate is not trusted.
 
 ### 3. Create everything in the controller
 
-Create a token with write scope for your user in Automation Platform. Then:
+Platform 2.7 needs Red Hat's `ansible.controller` collection, version 4.8.0 or later, which is not on Galaxy. Get an offline token from the
+"Connect to Hub" page at console.redhat.com/ansible/automation-hub and install it once. Each `read` line waits for you to paste a token, which keeps
+it out of your shell history:
 
 ```
-ansible-galaxy collection install awx.awx:24.6.1
-export CONTROLLER_HOST=https://YOUR_PLATFORM_ADDRESS
-export CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX=/api/controller/
+read -s ANSIBLE_GALAXY_SERVER_RH_TOKEN && export ANSIBLE_GALAXY_SERVER_RH_TOKEN
+export ANSIBLE_GALAXY_SERVER_LIST=rh
+export ANSIBLE_GALAXY_SERVER_RH_URL=https://console.redhat.com/api/automation-hub/content/published/
+export ANSIBLE_GALAXY_SERVER_RH_AUTH_URL=https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token
+ansible-galaxy collection install 'ansible.controller:>=4.8.0'
+unset ANSIBLE_GALAXY_SERVER_LIST
+```
+
+In Automation Platform, open Access Management > API Tokens and create a token with Write scope and no application. Controller tokens from before
+an upgrade to 2.7 no longer work. Then:
+
+```
+export CONTROLLER_HOST=https://PLATFORM
 read -s CONTROLLER_OAUTH_TOKEN && export CONTROLLER_OAUTH_TOKEN
-ansible-playbook -i inventory.local/hosts.yml aap/setup.yml -e aap_ee_image=HUB/vsso-ee:1 --ask-vault-pass
+ansible-playbook -i inventory.local/hosts.yml aap/setup.yml -e aap_ee_image=PLATFORM/vsso-ee:1 --ask-vault-pass
 ```
 
-The `read` line waits for you to paste the token, which keeps it out of your shell history. Other names, such as the organization, are at the
-top of `setup.yml` and can be set with `-e`. A warning about the collection version and the platform is expected.
+If the certificate is not trusted, also run `export CONTROLLER_VERIFY_SSL=false`. Other names, such as the organization, are at the top of
+`setup.yml` and can be set with `-e`.
 
 The controller must reach github.com to download the playbooks. It does so during setup and when someone syncs the project, never on its
 own, so merged changes reach your jobs only after a sync.

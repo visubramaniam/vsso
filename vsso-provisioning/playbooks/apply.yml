@@ -14,7 +14,7 @@
 
     - name: Load the plan
       ansible.builtin.set_fact:
-        plan: "{{ vsso_plan if vsso_plan | default('') else lookup('ansible.builtin.file', vsso_plan_file) | from_json }}"
+        plan: "{{ (vsso_plan if vsso_plan | default('') else lookup('ansible.builtin.file', vsso_plan_file)) | from_json }}"
 
     - name: Check that the plan is unchanged and current
       ansible.builtin.assert:

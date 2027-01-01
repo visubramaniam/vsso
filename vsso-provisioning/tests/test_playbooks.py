@@ -202,7 +202,7 @@ def test_plan_can_arrive_from_the_workflow(planned):
     lab = planned
     plan = lab.plan()
     lab.plan_file.unlink()
-    ok(lab.run("apply", vsso_approved=True, vsso_plan=plan))
+    ok(lab.run("apply", vsso_approved=True, vsso_plan=json.dumps(plan)))
 
 
 def test_wrong_zone_configuration_stops_before_any_change(planned):
