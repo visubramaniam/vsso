@@ -32,6 +32,19 @@
       ]
     },
     {
+      "question_name": "VSM",
+      "question_description": "The virtual storage machine to place the volumes in, or none for the array itself",
+      "required": true,
+      "type": "multiplechoice",
+      "variable": "vsso_vsm",
+      "min": 0,
+      "max": 1024,
+      "default": "none",
+      "choices": [
+        "none"
+      ]
+    },
+    {
       "question_name": "Volumes already exist",
       "question_description": "Yes gives these hosts existing volumes, found by name, and creates none",
       "required": true,

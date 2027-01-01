@@ -1,0 +1,96 @@
+---
+# Volumes in a VSM are made as LDEVs with chosen IDs, and hosts reach them through host groups. The array's own server objects are
+# not used, because they do not support a VSM that was set up by hand.
+# The lock keeps others from taking an ID between the check and the change. It covers every resource group on the array.
+- name: Change the array while it is locked
+  vars:
+    vsm_connection: "{{ vsso_connection | vsso_locked_connection(vsm_lock) }}"
+    vsm_unchanged: "{{ plan.array.name }} was not changed"
+  block:
+    - name: Lock the array's resource groups
+      hitachivantara.vspone_block.vsp.hv_resource_group_lock:
+        connection_info: "{{ vsso_connection }}"
+        state: present
+      when: vsso_vsm_lock | default(true) | bool
+      register: vsm_lock
+      no_log: true  # the reply holds a session token
+
+    - name: Check again under the lock
+      ansible.builtin.include_tasks: vsm_precheck.yml
+
+    # Also finishes a volume that an earlier run created without reaching its virtual LDEV ID.
+    - name: Create volumes
+      hitachivantara.vspone_block.vsp.hv_ldev:
+        connection_info: "{{ vsm_connection }}"
+        state: present
+        spec:
+          ldev_id: "{{ item.id }}"
+          vldev_id: "{{ item.virtual_id | default(omit, true) }}"
+          name: "{{ item.name if item.create else omit }}"
+          pool_id: "{{ plan.pool.pool_id if item.create else omit }}"
+          size: "{{ (item.capacity_mib // 1024) ~ 'GB' if item.create else omit }}"
+          # A VSP One Block 85 attaches only volumes with both of these. Sharing cannot be turned on later.
+          capacity_saving: "{{ saving[vsso_capacity_saving | default('compression', true)] if item.create else omit }}"
+          data_reduction_share: "{{ true if item.create else omit }}"
+      loop: "{{ vsso_work.volumes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: step_create
+      vars:
+        saving: {compression: compression, deduplication_and_compression: compression_deduplication}
+
+    - name: Create host groups
+      hitachivantara.vspone_block.vsp.hv_hg:
+        connection_info: "{{ vsm_connection }}"
+        state: present
+        spec:
+          port_id: "{{ item.port_id }}"
+          host_group_number: "{{ item.number }}"
+          name: "{{ item.name }}"
+          host_mode: "{{ plan.vsm.host_mode }}"
+          host_mode_options: "{{ plan.vsm.host_mode_options | default(omit, true) }}"
+          wwns: "{{ item.wwns | vsso_wwn_specs }}"
+      loop: "{{ vsso_work.groups | selectattr('create') | list }}"
+      loop_control:
+        label: "{{ item.name }} on {{ item.port_id }}"
+      register: step_groups
+
+    - name: Add WWNs to host groups that were already there
+      hitachivantara.vspone_block.vsp.hv_hg:
+        connection_info: "{{ vsm_connection }}"
+        state: present
+        spec:
+          state: add_wwn
+          port_id: "{{ item.port_id }}"
+          name: "{{ item.name }}"
+          wwns: "{{ item.wwns | vsso_wwn_specs }}"
+      loop: "{{ vsso_work.groups | rejectattr('create') | selectattr('wwns') | list }}"
+      loop_control:
+        label: "{{ item.name }} on {{ item.port_id }}"
+      register: step_wwns
+
+    # Every host gets a volume at the LUN ID in the plan.
+    - name: Attach the volumes to each host group
+      hitachivantara.vspone_block.vsp.hv_hg:
+        connection_info: "{{ vsm_connection }}"
+        state: present
+        spec:
+          state: present_ldev
+          port_id: "{{ item.port_id }}"
+          name: "{{ item.name }}"
+          lun_paths: "{{ item.luns }}"
+      loop: "{{ vsso_work.groups | selectattr('luns') | list }}"
+      loop_control:
+        label: "{{ item.name }} on {{ item.port_id }}"
+      register: step_luns
+
+    - name: Keep the reasons the array gave for anything it refused
+      ansible.builtin.set_fact:
+        vsso_refused: "{{ [step_create, step_groups, step_wwns, step_luns] | vsso_failures }}"
+  always:
+    - name: Unlock the array's resource groups
+      hitachivantara.vspone_block.vsp.hv_resource_group_lock:
+        connection_info: "{{ vsm_connection }}"
+        state: absent
+      when: vsm_lock.locked_resource_groups is defined
+      no_log: true

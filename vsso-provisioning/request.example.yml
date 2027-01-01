@@ -10,4 +10,5 @@ vsso_volume_base_name: esx01_ds
 vsso_volume_start_number: 1
 vsso_volume_count: 2
 vsso_volume_capacity_gb: 500
+# vsso_vsm: VSM-1  # a VSM from group_vars/all/vsm.yml, or none. Left out, the default set there is used
 vsso_drive_type: any  # or part of the drive type name, such as SSD

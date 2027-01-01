@@ -82,6 +82,19 @@ def test_form_starts_from_the_inventory_limits():
     assert spec["vsso_window_days"] == 3 and spec["vsso_pool_busy_limit_pct"] == 50 and spec["vsso_hosts"] == ""
 
 
+def test_form_offers_the_vsms_in_the_inventory():
+    def question(variables):
+        return [(q["choices"], q["default"]) for q in controller_form(load("survey.json"), variables)["spec"] if q["variable"] == "vsso_vsm"]
+    assert question(controller_inventory(HOSTS)["variables"]) == [(["VSM-1", "none"], "VSM-1")]
+    assert question({}) == question({"vsso_vsm": "", "vsso_vsms": None}) == [(["none"], "none")]
+
+
+def test_unknown_vsm_is_refused():
+    settings = controller_inventory(HOSTS)
+    settings["variables"]["vsso_vsm"] = "VSM-7"
+    assert "vsso_vsm is VSM-7, which is not in vsso_vsms" in controller_problems(settings, ARRAYS, SWITCHES)
+
+
 def test_image_and_requirements_agree():
     with open(os.path.join(ROOT, "requirements.yml")) as handle:
         wanted = yaml.safe_load(handle)["collections"]

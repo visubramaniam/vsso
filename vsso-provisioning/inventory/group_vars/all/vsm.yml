@@ -1,0 +1,20 @@
+---
+# Virtual storage machines (VSMs). Hosts see a VSM as one array with its own model and serial number, so a volume can move between
+# its arrays while hosts keep using it. Volumes are placed in the VSM named here unless a request names another one.
+# "none" places them on an array itself.
+vsso_vsm: VSM-1
+
+# Each VSM must already exist on all its arrays. vsso_vsms describes it and never creates or changes it.
+# virtual_ldev_ranges lists every array of the VSM with the virtual LDEV IDs that new volumes there may get. The ranges must not overlap,
+# because a volume keeps its virtual LDEV ID when it moves to another array of the VSM. Write IDs as 0x1000, 10:00 or 4096, up to 0xFEFF.
+# On each array the VSM's resource group needs undefined LDEV IDs for new volumes, and unused host group IDs on the ports hosts use.
+vsso_vsms:
+  VSM-1:
+    virtual_model: VSP One B85
+    virtual_serial: "90001"
+    virtual_ldev_ranges:
+      ARRAY-B85-1: 0x1000-0x1FFF
+      ARRAY-B85-2: 0x2000-0x2FFF
+
+# Lock the chosen array's resource groups while its volumes and host groups are made, so that nobody takes the same IDs meanwhile.
+vsso_vsm_lock: true

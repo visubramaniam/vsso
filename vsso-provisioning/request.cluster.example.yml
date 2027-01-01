@@ -13,4 +13,5 @@ vsso_volume_count: 2
 # true gives the hosts volumes that already exist, found by name, and creates none. The size is then not needed.
 vsso_use_existing_volumes: false
 vsso_volume_capacity_gb: 500
+# vsso_vsm: VSM-1  # a VSM from group_vars/all/vsm.yml, or none. Left out, the default set there is used
 vsso_drive_type: any

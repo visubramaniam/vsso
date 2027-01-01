@@ -27,6 +27,11 @@ ARRAY_MODULES = {
     "hv_vsp_one_volume_facts": ("VSPVolumeSimpleAPIArguments", "get_volume_simple_api_facts_args"),
     "hv_vsp_one_server": ("VSPOneServerArguments", "get_vsp_one_server_args"),
     "hv_vsp_one_volume": ("VSPVolumeSimpleAPIArguments", "get_volume_simple_api_args"),
+    "hv_resource_group_facts": ("VSPResourceGroupArguments", "resource_group_facts"),
+    "hv_resource_group_lock": ("VSPResourceGroupLockArguments", "rg_lock"),
+    "hv_ldev_facts": ("VSPVolumeArguments", "volume_fact"),
+    "hv_ldev": ("VSPVolumeArguments", "volume"),
+    "hv_hg": ("VSPHostGroupArguments", "host_group"),
 }
 STUB = '''#!/usr/bin/python
 from ansible.module_utils.basic import AnsibleModule
@@ -78,7 +83,29 @@ def run(module, name):
             facts(volumes=one[0] if one else "Did not find the volume", comments=[])
         facts(volumes=[dict(v, luns=[]) for v in found], comments=[])
 
-    state["calls"].append([name, module.params["state"], spec.get("nickname") or (spec.get("volume_name") or {}).get("base_name")])
+    if name == "hv_resource_group_facts":
+        facts(resource_groups=array.get("resource_groups") or [])
+    if name == "hv_ldev_facts":
+        owner = {i: g["id"] for g in array["resource_groups"] for i in g["ldevs"]}
+
+        def show(i):
+            ldev = array["ldevs"].get(str(i))
+            paths = [{"port_id": g["port_id"], "host_group_number": g["host_group_id"], "host_group_name": g["host_group_name"],
+                      "lun": p["lun"]} for g in array["host_groups"] for p in g.get("lun_paths") or [] if p["ldev_id"] == i]
+            # An LDEV ID that is only reserved has no virtual LDEV ID yet, which reads as 65534.
+            return dict({"ldev_id": i, "resource_group_id": owner.get(i, 0), "name": "", "emulation_type": "NOT DEFINED", "virtual_ldev_id": 65534,
+                         "pool_id": -1, "total_capacity_in_mb": 0}, **dict(ldev or {}, ports=paths))
+        if spec.get("resource_group_id") is not None:
+            assert spec["count"] == 1000 and not spec.get("start_ldev_id"), "only this read is complete"
+            wanted = sorted(i for i, g in owner.items() if g == spec["resource_group_id"])[:1000]
+        elif spec.get("ldev_ids"):
+            wanted = [int(i) for i in spec["ldev_ids"]]
+        else:
+            assert 0 <= int(spec["end_ldev_id"]) - int(spec["start_ldev_id"]) < 1000 and not spec.get("count")
+            wanted = sorted(int(i) for i in array["ldevs"] if int(spec["start_ldev_id"]) <= int(i) <= int(spec["end_ldev_id"]))
+        facts(volumes=[show(i) for i in wanted])
+
+    state["calls"].append([name, module.params["state"], spec.get("name") or spec.get("nickname") or (spec.get("volume_name") or {}).get("base_name")])
     fail = state.get("fail") or []
     if name == "hv_vsp_one_server":
         if module.params["state"] == "present":
@@ -125,6 +152,61 @@ def run(module, name):
                     volume["servers"] = sorted(set(volume["servers"]) | {server_id})
                     volume["luns"] += [{"lun": lun, "port_id": q, "server_id": server_id} for q in ports]
                     changed = True
+    if name == "hv_resource_group_lock":
+        if module.params["state"] == "present":
+            assert conn["username"] and not array.get("lock")
+            array["lock"] = "token-4b1d"
+        else:
+            assert conn["api_token"] == array["lock"]
+            array["lock"] = None
+        with open(path, "w") as f:
+            json.dump(state, f)
+        module.exit_json(changed=True, **({"locked_resource_groups": {"lock_token": array["lock"], "lock_session_id": 7}} if array["lock"] else {}))
+    if name in ("hv_ldev", "hv_hg"):
+        # The real module ignores the token when it also gets a login, and the array then refuses the second session.
+        if array.get("lock") and (conn.get("username") or conn.get("api_token") != array["lock"]):
+            module.fail_json(msg="the resource groups are locked by another session")
+        group = [g for g in array["resource_groups"] if g["virtual_serial_number"] != array["serial"]][0]
+    if name == "hv_ldev":
+        ldev_id = int(spec["ldev_id"])
+        assert ldev_id in group["ldevs"] and ldev_id, "outside the VSM, or an ID the real module ignores"
+        key = str(ldev_id)
+        if spec.get("size"):
+            assert key not in array["ldevs"], "the real module would change this volume"
+            array["ldevs"][key] = {"name": spec["name"], "emulation_type": "OPEN-V-CVS", "pool_id": spec["pool_id"], "virtual_ldev_id": 65534,
+                                   "total_capacity_in_mb": float(spec["size"][:-2]) * 1024, "resource_group_id": group["id"],
+                                   "deduplication_compression_mode": spec["capacity_saving"],
+                                   "is_data_reduction_share_enabled": bool(spec["data_reduction_share"])}
+        if spec.get("vldev_id") and "virtual" in fail:
+            with open(path, "w") as f:
+                json.dump(state, f)
+            module.fail_json(msg="the array refused the virtual LDEV ID")
+        if spec.get("vldev_id"):
+            assert int(spec["vldev_id"]) not in [v["virtual_ldev_id"] for v in array["ldevs"].values()]
+            array["ldevs"][key]["virtual_ldev_id"] = int(spec["vldev_id"])
+        changed = True
+    if name == "hv_hg":
+        here = [g for g in array["host_groups"] if g["port_id"] == spec["port_id"]]
+        found = [g for g in here if g["host_group_name"] == spec["name"]]
+        if not found:
+            assert {"port_id": spec["port_id"], "id": spec["host_group_number"]} in group["host_groups"], "not reserved for the VSM"
+            assert spec["host_group_number"] not in [g["host_group_id"] for g in here]
+            found = [{"port_id": spec["port_id"], "host_group_id": spec["host_group_number"], "host_group_name": spec["name"], "wwns": [],
+                      "lun_paths": [], "host_mode": spec["host_mode"], "options": spec["host_mode_options"], "resource_group_id": group["id"]}]
+            array["host_groups"] += found
+        for wwn in [w["wwn"] for w in spec.get("wwns") or []]:
+            assert wwn == wwn.upper()
+            if wwn.lower() in [w["id"] for g in here for w in g["wwns"]]:
+                errors.append("WWN %s is already on this port" % wwn)
+            else:
+                found[0]["wwns"].append({"id": wwn.lower()})
+        for path_ in spec.get("lun_paths") or []:
+            ldev, used = array["ldevs"][path_["ldev"]], {p["lun"] for p in found[0]["lun_paths"]}
+            if "attach" in fail or int(path_["lun"]) in used or ldev["virtual_ldev_id"] == 65534 or not ldev["is_data_reduction_share_enabled"]:
+                errors.append("The specified volume for this operation is not valid")
+            else:
+                found[0]["lun_paths"].append({"ldev_id": int(path_["ldev"]), "lun": int(path_["lun"])})
+        changed = not errors
     with open(path, "w") as f:
         json.dump(state, f)
     module.exit_json(changed=changed, comments=comments, errors=errors)

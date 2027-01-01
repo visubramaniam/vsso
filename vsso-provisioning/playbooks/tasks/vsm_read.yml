@@ -1,0 +1,36 @@
+# Reads a VSM on one array: its resource groups and every LDEV in them. Needs vsm, and takes vsm_connection,
+# vsm_new_count (how many free LDEV IDs a request needs) and vsm_ldev_ids (LDEVs to read whatever else is found).
+- name: Read resource groups
+  hitachivantara.vspone_block.vsp.hv_resource_group_facts:
+    connection_info: "{{ vsm_connection | default(vsso_connection) }}"
+  register: vsm_groups
+
+- name: Read the VSM's LDEVs
+  hitachivantara.vspone_block.vsp.hv_ldev_facts:
+    connection_info: "{{ vsm_connection | default(vsso_connection) }}"
+    spec: "{{ item }}"
+  loop: "{{ vsm_groups.ansible_facts.resource_groups | vsso_vsm_reads(vsm) }}"
+  register: vsm_ldevs
+
+# In a resource group of more than 1000 LDEVs, the read above lists only LDEVs that are in use.
+- name: Read the first free LDEV IDs one by one
+  hitachivantara.vspone_block.vsp.hv_ldev_facts:
+    connection_info: "{{ vsm_connection | default(vsso_connection) }}"
+    spec:
+      ldev_ids: "{{ unread }}"
+  when: unread | length > 0
+  register: vsm_more
+  vars:
+    seen: "{{ vsm_ldevs.results | map(attribute='ansible_facts.volumes') | flatten }}"
+    unread: >-
+      {{ vsm_groups.ansible_facts.resource_groups
+         | vsso_vsm_unread(vsm, seen, vsm_new_count | default(0) | int, vsm_ldev_ids | default([])) }}
+
+- name: Keep what matters of the VSM
+  ansible.builtin.set_fact:
+    vsso_vsm_array:
+      serial: "{{ vsso_serial | string }}"
+      vsm: "{{ vsm_groups.ansible_facts.resource_groups | vsso_vsm_state(vsm, seen + more) }}"
+  vars:
+    seen: "{{ vsm_ldevs.results | map(attribute='ansible_facts.volumes') | flatten }}"
+    more: "{{ (vsm_more.ansible_facts | default({})).volumes | default([]) }}"
