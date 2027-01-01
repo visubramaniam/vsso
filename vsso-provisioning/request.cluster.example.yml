@@ -14,4 +14,8 @@ vsso_volume_count: 2
 vsso_use_existing_volumes: false
 vsso_volume_capacity_gb: 500
 # vsso_vsm: VSM-1  # a VSM from group_vars/all/vsm.yml, or none. Left out, the default set there is used
+# The virtual LDEV IDs new volumes may get on each array of the VSM. An array left out keeps its range from vsm.yml.
+# vsso_virtual_ldev_ranges: |
+#   ARRAY-B85-1 0x1000-0x1FFF
+#   ARRAY-B85-2 0x2000-0x2FFF
 vsso_drive_type: any

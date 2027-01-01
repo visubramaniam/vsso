@@ -150,6 +150,7 @@ VSM_KEYS = ("virtual_model", "virtual_serial", "virtual_ldev_ranges")
 LAST_LDEV = 0xFEFF
 NOT_SET, GAD_RESERVE = 65534, 65535  # what the array reports in place of a virtual LDEV ID
 LAST_LUN = 1023
+LAST_HOST_GROUP = 254
 # Host mode and the host mode options Hitachi sets by default on VSP One Block for each operating system.
 HOST_MODES = {"Linux": ("LINUX", [68]), "HP-UX": ("HP", [12, 60]), "Solaris": ("SOLARIS", []), "AIX": ("AIX", [15]),
               "VMware": ("VMWARE_EXTENSION", [54, 63, 68, 110]), "Windows": ("WINDOWS_EXTENSION", [110])}
@@ -167,16 +168,37 @@ def _ldev_number(text):
     return int(text, 16 if text.lower().startswith("0x") else 10)
 
 
-def find_vsm(name, vsms):
-    """Return the checked definition of the VSM a request names, or None when it names none."""
+def _range_lines(ranges):
+    """Read virtual LDEV ranges given with a request: "array first-last" on each line, or a dictionary."""
+    if isinstance(ranges, dict):
+        return dict(ranges)
+    found = {}
+    for line in str(ranges or "").splitlines():
+        if line.strip():
+            array, _space, text = line.strip().partition(" ")
+            found[array.rstrip(":")] = "".join(text.split())
+    return found
+
+
+def find_vsm(name, vsms, ranges=None):
+    """Return the checked definition of the VSM a request names, or None when it names none.
+
+    ranges comes with the request. It replaces the range in the definition for each array it lists.
+    """
+    given = _range_lines(ranges)
     name, vsms = str(name or "").strip(), vsms or {}
     if name.lower() in ("", "none"):
+        if given:
+            raise AnsibleFilterError("vsso_virtual_ldev_ranges is set, but the request names no VSM")
         return None
     if name not in vsms:
         raise AnsibleFilterError("vsso_vsms has no VSM named '%s'. It has: %s" % (name, ", ".join(sorted(vsms)) or "none"))
-    spec, problems, ranges = vsms[name] or {}, [], {}
+    spec, problems, ranges = dict(vsms[name] or {}), [], {}
+    spec["virtual_ldev_ranges"] = dict(spec.get("virtual_ldev_ranges") or {}, **given)
     problems += ["%s is not a setting" % k for k in sorted(set(spec) - set(VSM_KEYS))]
-    problems += ["%s is missing" % k for k in VSM_KEYS if not spec.get(k)]
+    problems += ["%s is missing" % k for k in VSM_KEYS[:2] if not spec.get(k)]
+    if not spec["virtual_ldev_ranges"]:
+        problems.append("it has no virtual LDEV ranges. Give them with the request in vsso_virtual_ldev_ranges, or in vsso_vsms")
     serial = str(spec.get("virtual_serial") or "").strip()
     if serial and not re.match(r"^\d+$", serial):
         problems.append("virtual_serial '%s' is not a number" % serial)
@@ -192,7 +214,7 @@ def find_vsm(name, vsms):
                      for other, (low, high) in sorted(ranges.items()) if first <= high and low <= last]
         ranges[array] = [first, last]
     if problems:
-        raise AnsibleFilterError("VSM %s in vsso_vsms is not valid: %s" % (name, "; ".join(problems)))
+        raise AnsibleFilterError("VSM %s is not valid: %s" % (name, "; ".join(problems)))
     return {"name": name, "model": str(spec["virtual_model"]).strip(), "serial": serial, "ranges": ranges}
 
 
@@ -219,26 +241,49 @@ def vsm_reads(vsm, resource_groups):
 
 
 def vsm_unread(vsm, resource_groups, ldevs, count=0, also=()):
-    """LDEV IDs to read one by one: the lowest ones not seen yet, enough for a request, and those a plan names."""
+    """LDEV IDs to read one by one: the lowest ones of the VSM not seen yet, enough for a request, and those a plan names."""
     seen = {v["ldev_id"] for v in ldevs}
     ids = sorted({int(i) for g in _vsm_groups(vsm, resource_groups) for i in g.get("ldevs") or []} - seen - {0})
-    return sorted(set(ids[:int(count) + 20 if count else 0]) | (set(ids) & {int(i) for i in also}))
+    return sorted(set(ids[:int(count) + 20 if count else 0]) | ({int(i) for i in also} - seen))
 
 
-def vsm_state(vsm, resource_groups, ldevs):
-    """Keep what matters of a VSM on one array: its resource groups and LDEVs."""
+def _missing_ldevs(vsm, resource_groups, ldevs, count):
+    """How many free LDEV IDs a VSM lacks for a request."""
+    return int(count) - len([v for v in vsm_state(vsm, resource_groups, ldevs)["ldevs"] if _is_free(v)])
+
+
+def vsm_spare_reads(vsm, resource_groups, name, ldevs, count=0):
+    """The reads that show which LDEV IDs of an array's range are in use. None when the VSM has enough free ones."""
+    if name not in vsm["ranges"] or not count or _missing_ldevs(vsm, resource_groups, ldevs, count) <= 0:
+        return []
+    first, last = vsm["ranges"][name]
+    return [{"start_ldev_id": i, "end_ldev_id": min(i + 999, last)} for i in range(first, last + 1, 1000)]
+
+
+def vsm_spare_ids(vsm, resource_groups, name, ldevs, in_use, count=0):
+    """LDEV IDs that could be added to a VSM: in the array's range, not in use, and in no resource group but meta_resource."""
+    if not vsm_spare_reads(vsm, resource_groups, name, ldevs, count):
+        return []
+    taken = {0} | {v["ldev_id"] for v in in_use} | {int(i) for g in resource_groups for i in g.get("ldevs") or []}
+    first, last = vsm["ranges"][name]
+    spare = (i for i in range(first, last + 1) if i not in taken)
+    return list(itertools.islice(spare, _missing_ldevs(vsm, resource_groups, ldevs, count) + 20))
+
+
+def vsm_state(vsm, resource_groups, ldevs, others=()):
+    """Keep what matters of a VSM on one array: the resource groups, the VSM's LDEVs, and those in others that are not in it."""
     ours = {g["id"]: {int(i) for i in g.get("ldevs") or []} for g in _vsm_groups(vsm, resource_groups)}
     inside = set().union(*ours.values()) if ours else set()
     groups = [{"id": g["id"], "name": g.get("name"), "serial": str(g.get("virtual_serial_number") or ""),
                "model": g.get("virtual_model"), "ports": g.get("ports") or [],
-               "host_groups": [[h.get("port_id") or h.get("port"), h["id"]] for h in g.get("host_groups") or []] if g["id"] in ours else []}
+               "host_groups": [[h.get("port_id") or h.get("port"), h["id"]] for h in g.get("host_groups") or []]}
               for g in resource_groups or []]
-    kept = {}
+    kept, others = {}, {int(i) for i in others}
     for v in ldevs:
-        if v["ldev_id"] in inside:
+        if v["ldev_id"] in inside or v["ldev_id"] in others:
             virtual = v.get("virtual_ldev_id")
             kept[v["ldev_id"]] = {
-                "id": v["ldev_id"], "name": v.get("name") or "",
+                "id": v["ldev_id"], "name": v.get("name") or "", "group_id": v.get("resource_group_id"),
                 "defined": not str(v.get("emulation_type") or "").upper().startswith("NOT DEFINED"),
                 "virtual_id": None if virtual in (None, -1, "") else int(virtual),
                 "pool_id": v.get("pool_id"), "mib": v.get("total_capacity_in_mb") or 0,
@@ -246,7 +291,18 @@ def vsm_state(vsm, resource_groups, ldevs):
                 "saving": str(v.get("deduplication_compression_mode") or "").lower(),
                 "luns": [{"port_id": p.get("port_id"), "number": p.get("host_group_number"), "lun": p.get("lun"),
                           "group": p.get("host_group_name")} for p in v.get("ports") or []]}
-    return {"groups": groups, "ldevs": [kept[i] for i in sorted(kept)]}
+    return {"groups": groups, "ldevs": [kept[i] for i in sorted(kept) if i in inside],
+            "outside": [kept[i] for i in sorted(kept) if i not in inside]}
+
+
+def _is_free(ldev):
+    """A VSM's own LDEV ID that a new volume can take. One set aside for global-active device has another virtual ID."""
+    return bool(ldev["id"]) and not ldev["defined"] and ldev["virtual_id"] in (None, NOT_SET)
+
+
+def _can_be_added(ldev):
+    """An undefined LDEV ID outside every resource group. Its virtual ID, if shown, is its own and is cleared when it is added."""
+    return bool(ldev["id"]) and not ldev["defined"] and ldev["group_id"] == 0 and ldev["virtual_id"] in (None, NOT_SET, ldev["id"])
 
 
 def _virtual_id(ldev):
@@ -284,7 +340,7 @@ def _vsm_problems(vsm, arrays):
             others = sorted({"%s (%s)" % (g["serial"], g["model"]) for g in array["vsm"]["groups"] if g["serial"]})
             problems.append("%s has no VSM with serial %s. It has: %s" % (name, vsm["serial"], ", ".join(others) or "none"))
         if groups and name not in vsm["ranges"]:
-            problems.append("%s also holds %s, but vsso_vsms gives it no range" % (name, vsm["name"]))
+            problems.append("%s also holds %s, but has no virtual LDEV range" % (name, vsm["name"]))
         problems += ["%s reports %s as model '%s', not '%s'" % (name, vsm["name"], m, vsm["model"])
                      for m in sorted({str(g["model"]) for g in groups}) if not _same_model(m, vsm["model"])]
     return problems
@@ -299,18 +355,25 @@ def _number(group):
 
 
 def _vsm_view(vsm, array, hosts):
-    """What one array offers a request inside a VSM: host groups, free host group IDs, and where host WWNs already are."""
+    """What one array offers a request inside a VSM: host groups, free host group IDs, and where host WWNs already are.
+
+    The VSM's own free host group IDs come first, then IDs that no resource group has and that apply can add.
+    """
     ours = [g for g in array["vsm"]["groups"] if g["serial"] == vsm["serial"]]
     reserved = {(port, number) for g in ours for port, number in g["host_groups"]}
     defined = {(g["port_id"], _number(g)): g for g in array.get("host_groups") or []}
     free, outside = {}, {}
     for port, number in sorted(reserved - set(defined)):
         free.setdefault(port, []).append(number)
+    claimed = {(port, number) for g in array["vsm"]["groups"] for port, number in g["host_groups"]} | set(defined)
+    for port in array.get("port_fabrics") or {}:
+        free.setdefault(port, []).extend(n for n in range(1, LAST_HOST_GROUP + 1) if (port, n) not in claimed)
     for key, group in defined.items():
         for wwn in _wwns(group) if key not in reserved else ():
             outside.setdefault(wwn, set()).add(group["port_id"])
     return {"vsm": vsm, "inside": {k: g for k, g in defined.items() if k in reserved}, "free": free, "outside": outside,
-            "ldevs": {v["id"]: v for v in array["vsm"]["ldevs"]},
+            "ldevs": {v["id"]: v for v in array["vsm"]["ldevs"]}, "reserved": reserved,
+            "spare": [v["id"] for v in array["vsm"]["outside"] if _can_be_added(v)],
             "names": {(g["port_id"], g.get("host_group_name")): k for k, g in defined.items()},
             "wwns": {normalize_wwn(h["wwn"]) for host in hosts for h in host["hbas"]},
             "others": {p: g["name"] for g in array["vsm"]["groups"] if g not in ours for p in g["ports"]}, "groups": []}
@@ -322,7 +385,7 @@ def _rate_vsm_ports(rows, view):
         if port_id in view["others"]:
             row["reasons"].append("port belongs to resource group %s, outside %s" % (view["others"][port_id], view["vsm"]["name"]))
         elif not view["free"].get(port_id):
-            row["reasons"].append("no free host group ID is reserved for %s on this port" % view["vsm"]["name"])
+            row["reasons"].append("no host group ID is free on this port")
 
 
 def _group_name(vsm, host):
@@ -367,23 +430,28 @@ def _add_host_groups(view, rows, host, new_paths):
     for path in new_paths:
         for port_id in path["port_ids"]:
             if port_id not in mine:
-                mine[port_id] = {"port_id": port_id, "number": view["free"][port_id].pop(0), "name": _group_name(view["vsm"], host),
-                                 "exists": False, "hosts": [host["name"]], "wwns": [], "add_wwns": []}
+                number = view["free"][port_id].pop(0)
+                mine[port_id] = {"port_id": port_id, "number": number, "name": _group_name(view["vsm"], host),
+                                 "exists": False, "add_id": (port_id, number) not in view["reserved"], "hosts": [host["name"]], "wwns": [], "add_wwns": []}
                 view["groups"].append(mine[port_id])
                 if not view["free"][port_id]:
-                    rows[port_id]["reasons"].append("this request uses the last host group ID reserved for %s" % view["vsm"]["name"])
+                    rows[port_id]["reasons"].append("this request uses the last free host group ID")
             mine[port_id]["add_wwns"].append(path["hba_wwn"])
             mine[port_id]["wwns"].append(path["hba_wwn"])
 
 
 def _vsm_ldevs(view, name, count, used):
-    """Choose free LDEV IDs and virtual LDEV IDs, lowest first. Returns ([(id, virtual id)], problem)."""
+    """Choose free LDEV IDs and virtual LDEV IDs, lowest first. Returns ([(id, virtual id)], problem).
+
+    When the VSM has too few LDEV IDs, unused ones from the array's range make up the rest.
+    """
     vsm = view["vsm"]
     first, last = vsm["ranges"][name]
-    free = [i for i, v in sorted(view["ldevs"].items()) if i and not v["defined"] and v["virtual_id"] in (None, NOT_SET)][:count]
+    own = [i for i, v in sorted(view["ldevs"].items()) if _is_free(v)]
+    free = (own + view["spare"])[:count]
     if len(free) < count:
-        return [], ("%s has %d free LDEV IDs in %s and the request needs %d. Add undefined LDEV IDs to the VSM's resource group"
-                    % (name, len(free), vsm["name"], count))
+        return [], ("%s has %d free LDEV IDs in %s and %d more that could be added from %s-%s. The request needs %d" % (
+            name, len(own), vsm["name"], len(view["spare"]), _hex(first), _hex(last), count))
     taken, pairs = set(), []
     for ldev_id in free:
         # The same number on both sides is the easiest to follow, so it is used when the range allows.
@@ -457,12 +525,21 @@ def vsm_work(plan, arrays, host_groups, pool=None, limits=None):
     target, vsm = plan["array"]["name"], plan["vsm"]
     problems, volumes, groups, lines = _vsm_problems(vsm, arrays), [], [], []
     if problems:
-        return {"problems": problems, "volumes": [], "groups": [], "left": [], "lines": []}
-    ldevs = {v["id"]: v for v in arrays[target]["vsm"]["ldevs"]}
+        return {"problems": problems, "add": {}, "not_added": [], "volumes": [], "groups": [], "left": [], "lines": []}
+    state = arrays[target]["vsm"]
+    ldevs = {v["id"]: v for v in state["ldevs"]}
+    outside = {v["id"]: v for v in state["outside"]}
+    new_ldevs, new_numbers = [], {}
     used = _virtual_ids_in_use(arrays)
 
     for want in plan["volumes"]:
         ldev, label = ldevs.get(want["id"]), "LDEV %s" % _hex(want["id"])
+        if not ldev and want.get("add_id") and want["id"] in outside:
+            ldev = outside[want["id"]]
+            if not _can_be_added(ldev):
+                problems.append("%s is no longer free to add to %s" % (label, vsm["name"]))
+                continue
+            new_ldevs.append(want["id"])
         if not ldev:
             problems.append("%s is no longer part of %s, or could not be read" % (label, vsm["name"]))
             continue
@@ -478,7 +555,7 @@ def vsm_work(plan, arrays, host_groups, pool=None, limits=None):
                 problems.append("%s, %s, now has virtual ID %s" % (label, ldev["name"], _hex(ldev["virtual_id"])))
         elif plan["existing_volumes"]:
             problems.append("%s, %s, no longer exists" % (label, want["name"]))
-        elif ldev["virtual_id"] not in (None, NOT_SET):
+        elif want["id"] in ldevs and ldev["virtual_id"] not in (None, NOT_SET):
             problems.append("%s is now set aside, with virtual ID %s" % (label, _hex(ldev["virtual_id"])))
         holders = sorted(used.get(want["virtual_id"], set()) - {(target, want["id"])})
         if holders:
@@ -490,14 +567,18 @@ def vsm_work(plan, arrays, host_groups, pool=None, limits=None):
                             "virtual_id": None if right else want["virtual_id"]})
 
     defined = {(g["port_id"], _number(g)): g for g in host_groups or []}
-    reserved = {(p, n) for g in arrays[target]["vsm"]["groups"] if g["serial"] == vsm["serial"] for p, n in g["host_groups"]}
+    ours = [g for g in state["groups"] if g["serial"] == vsm["serial"]]
+    reserved = {(p, n) for g in ours for p, n in g["host_groups"]}
+    elsewhere = {(p, n) for g in state["groups"] if g not in ours for p, n in g["host_groups"]}
     names = {v["id"]: v["name"] for v in plan["volumes"]}
     found = {}
     for want in plan["host_groups"]:
         key, label = (want["port_id"], want["number"]), "host group %s on %s" % (want["name"], want["port_id"])
         group = defined.get(key)
-        if key not in reserved:
-            problems.append("host group ID %s on %s is no longer reserved for %s" % (want["number"], want["port_id"], vsm["name"]))
+        if key not in reserved and want.get("add_id") and not group and key not in elsewhere:
+            new_numbers.setdefault(want["port_id"], []).append(want["number"])
+        elif key not in reserved:
+            problems.append("host group ID %s on %s is not free to use in %s any more" % (want["number"], want["port_id"], vsm["name"]))
         if group and group.get("host_group_name") != want["name"]:
             problems.append("host group ID %s on %s is now in use as %s" % (want["number"], want["port_id"], group.get("host_group_name")))
             continue
@@ -535,7 +616,14 @@ def vsm_work(plan, arrays, host_groups, pool=None, limits=None):
         if new_mib and not subscription_ok(pool, new_mib):
             problems.append("the volumes would take the pool over its subscription limit")
 
-    left = ["volume %s is not %s" % (v["name"], "created" if v["create"] else "at its virtual LDEV ID") for v in volumes]
+    add = {}
+    if new_ldevs or new_numbers:
+        add = {"group_id": min(g["id"] for g in ours), "ldevs": new_ldevs,
+               "host_groups": [{"port_id": p, "ids": sorted(n)} for p, n in sorted(new_numbers.items())]}
+    left = ["LDEV ID %s is not in %s" % (_hex(i), vsm["name"]) for i in new_ldevs]
+    left += ["host group ID %s on %s is not in %s" % (n, p, vsm["name"]) for p, ids in sorted(new_numbers.items()) for n in sorted(ids)]
+    added = list(left)
+    left += ["volume %s is not %s" % (v["name"], "created" if v["create"] else "at its virtual LDEV ID") for v in volumes]
     for g in groups:
         label = "host group %s on %s" % (g["name"], g["port_id"])
         if g["create"]:
@@ -546,7 +634,7 @@ def vsm_work(plan, arrays, host_groups, pool=None, limits=None):
     for v in plan["volumes"]:
         lines.append("%s: LDEV %s, virtual LDEV %s, %s" % (v["name"], _hex(v["id"]), _hex(v["virtual_id"]), "; ".join(
             "LUN %s in %s" % (lun, ", ".join(where)) for lun, where in sorted(found.get(v["id"], {}).items())) or "not attached"))
-    return {"problems": problems, "volumes": volumes, "groups": groups, "left": left, "lines": lines}
+    return {"problems": problems, "add": add, "not_added": added, "volumes": volumes, "groups": groups, "left": left, "lines": lines}
 
 
 # ---------------------------------------------------------------- pools
@@ -961,7 +1049,7 @@ def _planned_volumes(names, spec, found, array, pairs, view):
     if not spec.get("existing"):
         size = int(spec["capacity_gb"]) * GIB_IN_MIB
         return [dict({"name": n, "id": None, "capacity_mib": size, "attached_ids": [], "attached_to": [], "luns": []},
-                     **({"id": pairs[i][0], "virtual_id": pairs[i][1]} if pairs else {})) for i, n in enumerate(names)]
+                     **({"id": pairs[i][0], "virtual_id": pairs[i][1], "add_id": pairs[i][0] not in view["ldevs"]} if pairs else {})) for i, n in enumerate(names)]
     nicknames = {s["id"]: s.get("nickname") or s.get("nick_name") for s in array.get("servers") or []}
     volumes = []
     for v in found:
@@ -1161,6 +1249,10 @@ def plan_text(plan):
                 vsm["name"], vsm["model"], vsm["serial"], ", ".join(sorted(vsm["ranges"]))))
             out += ["  %s: LDEV %s, virtual LDEV %s, LUN %s on every host" % (v["name"], _hex(v["id"]), _hex(v["virtual_id"]), v["lun"])
                     for v in plan["volumes"]]
+            ids = ["LDEV %s" % _hex(v["id"]) for v in plan["volumes"] if v.get("add_id")]
+            ids += ["host group %s on %s" % (g["number"], g["port_id"]) for g in plan["host_groups"] if g.get("add_id")]
+            if ids:
+                out.append("  Unused IDs to add to the VSM first: %s" % ", ".join(ids))
         out.append("  Busiest parity group: %s. Processor: %s" % (_show(pool["busy_pct"], "%"), _show(pool["mpb_busy_pct"], "%")))
         if len(servers) > 1:
             out.append("  Every host below gets every volume.")
@@ -1297,7 +1389,9 @@ class FilterModule(object):
             "vsso_find_vsm": find_vsm,
             "vsso_vsm_reads": lambda groups, vsm: vsm_reads(vsm, groups),
             "vsso_vsm_unread": lambda groups, vsm, ldevs, count=0, also=(): vsm_unread(vsm, groups, ldevs, count, also),
-            "vsso_vsm_state": lambda groups, vsm, ldevs: vsm_state(vsm, groups, ldevs),
+            "vsso_vsm_spare_reads": lambda groups, vsm, name, ldevs, count=0: vsm_spare_reads(vsm, groups, name, ldevs, count),
+            "vsso_vsm_spare_ids": lambda groups, vsm, name, ldevs, in_use, count=0: vsm_spare_ids(vsm, groups, name, ldevs, in_use, count),
+            "vsso_vsm_state": lambda groups, vsm, ldevs, others=(): vsm_state(vsm, groups, ldevs, others),
             "vsso_vsm_work": vsm_work,
             "vsso_locked_connection": locked_connection,
             "vsso_wwn_specs": lambda wwns: [{"wwn": w.upper()} for w in wwns],

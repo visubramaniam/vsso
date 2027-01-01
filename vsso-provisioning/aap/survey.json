@@ -45,6 +45,17 @@
       ]
     },
     {
+      "question_name": "Virtual LDEV ranges",
+      "question_description": "One array per line, with its first and last ID. Example: ARRAY-B85-1 0x1000-0x1FFF. Leave empty to use the ranges set for the VSM",
+      "required": false,
+      "type": "textarea",
+      "variable": "vsso_virtual_ldev_ranges",
+      "min": 0,
+      "max": 4096,
+      "default": "",
+      "choices": ""
+    },
+    {
       "question_name": "Volumes already exist",
       "question_description": "Yes gives these hosts existing volumes, found by name, and creates none",
       "required": true,

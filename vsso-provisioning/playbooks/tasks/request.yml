@@ -4,7 +4,7 @@
     vsso_request:
       hosts: "{{ vsso_hosts | default('') | vsso_parse_hosts(vsso_host_name | default(''), vsso_host_hbas | default('')) }}"
       site: "{{ vsso_host_site | default('') | string | trim }}"
-      vsm: "{{ vsso_vsm | default('') | vsso_find_vsm(vsso_vsms | default({}, true)) }}"
+      vsm: "{{ vsso_vsm | default('') | vsso_find_vsm(vsso_vsms | default({}, true), vsso_virtual_ldev_ranges | default('')) }}"
       vsm_choices: "{{ vsso_vsms | default({}, true) | list }}"
       os_type: "{{ vsso_host_os | default('') }}"
       os_type_options: "{{ vsso_host_os_options | default([]) }}"

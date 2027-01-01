@@ -39,20 +39,30 @@ Hosts see a VSM as one array with its own model and serial number. A volume insi
 using it, which is what makes the arrays one pool of storage. `vsso_vsm` in `inventory/group_vars/all/vsm.yml` names the VSM volumes go in
 by default, and a request can name another. `none` places volumes on an array itself, as before, and the plan then points out that no VSM was chosen.
 
-`vsso_vsms` describes each VSM: its model, its serial number, and the virtual LDEV IDs each array may hand out. Nothing here creates or
-changes a VSM. Set these up on every array of the VSM first:
+`vsso_vsms` describes each VSM: its model, its serial number, and the range of virtual LDEV IDs each array may hand out. The VSM must already
+exist on all of its arrays. The ranges must not overlap. A request can give them itself, and they can then be left out of `vsso_vsms`:
 
-- Undefined LDEV IDs in the VSM's resource group, at least one for each new volume. LDEV 0 is never used.
-- Unused host group IDs in the VSM's resource group, on every port hosts may use. Each new host takes one on each of its ports.
+```
+vsso_virtual_ldev_ranges: |
+  ARRAY-B85-1 0x1000-0x1FFF
+  ARRAY-B85-2 0x2000-0x2FFF
+```
+
+New volumes need undefined LDEV IDs in the VSM's resource group, and new hosts need unused host group IDs there on each of their ports.
+Whatever is missing is added to the VSM on the chosen array, and the plan lists those IDs before you approve:
+
+- LDEV IDs come from the array's virtual LDEV range, so choose a range whose LDEV IDs are free on that array too.
+- Only IDs that are not in use and belong to no other resource group are taken. LDEV 0 is never used.
+- IDs are added just before the lock described below, because the array refuses it while locked. If the run then stops, they stay in the VSM for the next one.
 
 | Step | Rule in a VSM |
 |---|---|
 | VSM | Each array listed must report the serial number and model, and no other array in the cluster may hold the VSM. All of its arrays must be readable |
 | Array and pool | The same rules as below, among the arrays of the VSM. Only the host's volumes inside the VSM count for keeping them together |
-| LDEV ID | The lowest undefined one in the VSM, leaving out IDs that are set aside for global-active device |
+| LDEV ID | The lowest undefined one in the VSM, leaving out IDs that are set aside for global-active device. If there are too few, the lowest unused ones in the array's range |
 | Virtual LDEV ID | The LDEV ID itself if it is in the array's range and unused, otherwise the lowest unused one in the range. Every array is checked, because a moved volume keeps its ID |
-| Port | The same rules as below. The port also needs a free host group ID in the VSM, and must not belong to another resource group |
-| Host group | The one in the VSM that already holds the host's WWN, or a new one named after the host and the virtual serial. A group that also holds WWNs outside the request is refused |
+| Port | The same rules as below. The port also needs a free host group ID, and must not belong to another resource group |
+| Host group | The one in the VSM that already holds the host's WWN, or a new one, with an ID the VSM already has if possible, named after the host and the virtual serial. A group that also holds WWNs outside the request is refused |
 | LUN ID | The lowest one free on every host in the request, and the same for all of them. An existing volume keeps the one it has |
 
 Apply works with LDEVs and host groups here. The array's own server objects are not used, because they do not support a VSM that was set

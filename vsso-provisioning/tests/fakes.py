@@ -28,6 +28,7 @@ ARRAY_MODULES = {
     "hv_vsp_one_server": ("VSPOneServerArguments", "get_vsp_one_server_args"),
     "hv_vsp_one_volume": ("VSPVolumeSimpleAPIArguments", "get_volume_simple_api_args"),
     "hv_resource_group_facts": ("VSPResourceGroupArguments", "resource_group_facts"),
+    "hv_resource_group": ("VSPResourceGroupArguments", "resource_group"),
     "hv_resource_group_lock": ("VSPResourceGroupLockArguments", "rg_lock"),
     "hv_ldev_facts": ("VSPVolumeArguments", "volume_fact"),
     "hv_ldev": ("VSPVolumeArguments", "volume"),
@@ -152,6 +153,19 @@ def run(module, name):
                     volume["servers"] = sorted(set(volume["servers"]) | {server_id})
                     volume["luns"] += [{"lun": lun, "port_id": q, "server_id": server_id} for q in ports]
                     changed = True
+    if name == "hv_resource_group":
+        # The real array refuses this while locked. The real module leaves out LDEVs it cannot add, and still succeeds.
+        assert not array.get("lock") and spec["state"] == "add_resource"
+        group = [g for g in array["resource_groups"] if g["id"] == spec["id"]][0]
+        owned = [i for g in array["resource_groups"] for i in g["ldevs"]]
+        if "add" not in fail:
+            group["ldevs"] += [int(i) for i in spec.get("ldevs") or [] if int(i) not in owned]
+        for item in spec.get("host_groups") or []:
+            for number in item["ids"]:
+                entry = {"port_id": item["port_id"], "id": number}
+                assert not any(entry in g["host_groups"] for g in array["resource_groups"])
+                group["host_groups"].append(entry)
+        changed = True
     if name == "hv_resource_group_lock":
         if module.params["state"] == "present":
             assert conn["username"] and not array.get("lock")

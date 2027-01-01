@@ -520,6 +520,30 @@ def test_vsm_changed_since_the_plan(vsm_planned, address, change, message):
     assert lab.read()["calls"] == []
 
 
+def test_vsm_without_free_ids_gets_them(lab):
+    def empty(state):
+        add_vsm(state)
+        for address in ("a1", "a2"):
+            group = state["arrays"][address]["resource_groups"][1]
+            group.update(ldevs=group["ldevs"][:1], host_groups=[])
+    lab.change(empty)
+    ranges = "ARRAY-B85-1 0x1000-0x10FF\nARRAY-B85-2 0x2000-0x2FFF"
+    text = ok(lab.run("plan", vsso_vsm="VSM-1", vsso_paths_per_hba=1, vsso_virtual_ldev_ranges=ranges)).text
+    assert "Unused IDs to add to the VSM first: LDEV 0x2001, LDEV 0x2002, host group 1 on CL1-A, host group 1 on CL2-B" in text
+    lab.change(lambda s: s.update(fail=["add"]))
+    failed(lab.run("apply", vsso_approved=True), "No volume or host group was created. LDEV ID 0x2001 is not in VSM-1; LDEV ID 0x2002 is not in VSM-1")
+    half = lab.read()["arrays"]["a2"]
+    assert len(half["ldevs"]) == 1 and not half["host_groups"] and half["lock"] is None
+    lab.change(lambda s: s.update(fail=[]))
+    ok(lab.run("apply", vsso_approved=True))
+    state = lab.read()
+    group = state["arrays"]["a2"]["resource_groups"][1]
+    assert group["ldevs"] == [0x2000, 0x2001, 0x2002] and sorted(h["port_id"] for h in group["host_groups"]) == ["CL1-A", "CL2-B"]
+    assert all(len(g["lun_paths"]) == 2 for g in state["arrays"]["a2"]["host_groups"]) and len(state["arrays"]["a2"]["host_groups"]) == 2
+    ok(lab.run("apply", vsso_approved=True))
+    assert lab.read()["arrays"] == state["arrays"]
+
+
 def test_hosts_join_volumes_in_a_vsm(vsm_planned):
     lab = vsm_planned
 

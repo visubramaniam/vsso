@@ -7,7 +7,8 @@ vsso_vsm: VSM-1
 # Each VSM must already exist on all its arrays. vsso_vsms describes it and never creates or changes it.
 # virtual_ldev_ranges lists every array of the VSM with the virtual LDEV IDs that new volumes there may get. The ranges must not overlap,
 # because a volume keeps its virtual LDEV ID when it moves to another array of the VSM. Write IDs as 0x1000, 10:00 or 4096, up to 0xFEFF.
-# On each array the VSM's resource group needs undefined LDEV IDs for new volumes, and unused host group IDs on the ports hosts use.
+# A request can give its own ranges in vsso_virtual_ldev_ranges. They can then be left out here.
+# When the VSM has too few free LDEV IDs, apply adds unused ones from the same range to it, so choose ranges that new volumes may use.
 vsso_vsms:
   VSM-1:
     virtual_model: VSP One B85

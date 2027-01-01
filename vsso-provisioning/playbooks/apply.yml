@@ -77,7 +77,7 @@
       ansible.builtin.include_tasks: tasks/vsm_read.yml
       vars:
         vsm: "{{ plan.vsm }}"
-        vsm_ldev_ids: "{{ plan.volumes | map(attribute='id') | list }}"
+        vsm_ldev_ids: "{{ plan.volumes | map(attribute='id') | list if inventory_hostname == plan.array.name else [] }}"
 
 - name: Check that the array still matches the plan
   hosts: vsso_target_array

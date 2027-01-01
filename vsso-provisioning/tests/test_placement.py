@@ -526,7 +526,7 @@ def group(port_id, number, name, wwns=(), luns=()):
             "wwns": [{"id": w} for w in wwns], "lun_paths": [{"ldev_id": i, "lun": n} for i, n in luns]}
 
 
-def in_vsm(array_, first, volumes=(), ids=5, numbers=(5, 6), groups=(), **extra):
+def in_vsm(array_, first, volumes=(), ids=5, numbers=(5, 6), groups=(), spare=(), **extra):
     """An array with a VSM. volumes maps an LDEV ID to what differs from a usual volume."""
     members = list(range(first, first + ids))
     reserved = [{"port_id": p, "id": n} for p in array_["port_fabrics"] for n in numbers]
@@ -538,8 +538,9 @@ def in_vsm(array_, first, volumes=(), ids=5, numbers=(5, 6), groups=(), **extra)
                            "total_capacity_in_mb": 512000.0, "deduplication_compression_mode": "compression", "is_data_reduction_share_enabled": True,
                            "ports": [{"port_id": g["port_id"], "host_group_number": g["host_group_id"], "host_group_name": g["host_group_name"],
                                       "lun": x["lun"]} for g in groups for x in g["lun_paths"] if x["ldev_id"] == ldev_id]}, **values))
+    ldevs += [{"ldev_id": i, "emulation_type": "NOT DEFINED", "virtual_ldev_id": -1, "resource_group_id": 0} for i in spare]
     vsm = p.find_vsm("VSM-1", VSMS)
-    return dict(array_, host_groups=array_["host_groups"] + list(groups), vsm=p.vsm_state(vsm, raw, ldevs))
+    return dict(array_, host_groups=array_["host_groups"] + list(groups), vsm=p.vsm_state(vsm, raw, ldevs, spare))
 
 
 def vsm_build(a=None, b=None, req=None, **volumes):
@@ -596,8 +597,7 @@ def test_ldev_ids_outside_the_virtual_range_get_one_inside():
 
 
 @pytest.mark.parametrize("a, message", [
-    (dict(ids=1), "A has 1 free LDEV IDs in VSM-1 and the request needs 2"),
-    (dict(numbers=()), "fabric Fabric-A has too few usable ports"),
+    (dict(ids=1), "A has 1 free LDEV IDs in VSM-1 and 0 more that could be added from 0x1000-0x1FFF. The request needs 2"),
     (dict(groups=[group("CL1-A", 9, "old", [H1]), group("CL2-A", 9, "old", [H1]), group("CL3-A", 9, "old", [H1])]), "already has a host group outside the VSM"),
     (dict(groups=[group("CL1-A", 5, "shared", [H1, "10000000000000ff"])]), "also holds WWN 10000000000000ff")])
 def test_array_short_of_something_is_passed_over(a, message):
@@ -619,7 +619,7 @@ def test_every_array_of_the_vsm_is_needed():
     assert not plan["ok"] and "B is part of VSM-1 but could not be read" in why(plan)
     extra = {"A": in_vsm(array("1"), 0x1000), "B": in_vsm(array("2"), 0x2000), "C": in_vsm(array("3"), 0x3000)}
     plan = p.build_plan(wanted, extra, {n: load() for n in "123"}, dict(POLICY), now=NOW)
-    assert not plan["ok"] and "C also holds VSM-1, but vsso_vsms gives it no range" in why(plan)
+    assert not plan["ok"] and "C also holds VSM-1, but has no virtual LDEV range" in why(plan)
 
 
 def test_an_arrays_own_serial_is_not_a_vsm():
@@ -643,7 +643,8 @@ def test_lun_is_free_on_every_host_and_existing_groups_are_kept():
     assert all(g["exists"] and not g["add_wwns"] for g in plan["host_groups"])
 
 
-def test_last_reserved_host_group_is_not_given_twice():
+def test_last_host_group_id_is_not_given_twice(monkeypatch):
+    monkeypatch.setattr(p, "LAST_HOST_GROUP", 0)  # no IDs beyond the VSM's own
     hosts = [{"name": "h%d" % i, "hbas": [{"wwn": "10000000000000%02d" % i, "fabric": "Fabric-A"}]} for i in range(4)]
     plan = vsm_build(a=in_vsm(array("1", used_tb=1), 0x1000, numbers=(5,)), req=dict(request(), hosts=hosts[:3]))
     assert len({(g["port_id"], g["number"]) for g in plan["host_groups"]}) == 3
@@ -661,12 +662,57 @@ def test_joining_keeps_the_lun_or_says_why_not():
     assert "already use that LUN for another volume" in why(vsm_build(a=a, existing=True, count=1))
 
 
+def test_missing_ids_are_added_to_the_vsm():
+    a = in_vsm(array("1", used_tb=1), 0x1000, ids=1, numbers=(), spare=(0x1004, 0x1005))
+    plan = vsm_build(a=a)
+    assert plan["ok"] and [(v["id"], v["virtual_id"], v["add_id"]) for v in plan["volumes"]] == [(0x1000, 0x1000, False), (0x1004, 0x1004, True)]
+    assert [(g["port_id"], g["number"], g["add_id"]) for g in plan["host_groups"]] == [("CL1-A", 1, True), ("CL2-B", 1, True)]
+    assert "Unused IDs to add to the VSM first: LDEV 0x1004, host group 1 on CL1-A, host group 1 on CL2-B" in " ".join(p.plan_text(plan))
+    arrays = {"A": a, "B": in_vsm(array("2"), 0x2000)}
+    work = p.vsm_work(plan, arrays, [])
+    assert not work["problems"] and len(work["not_added"]) == 3
+    assert work["add"] == {"group_id": 4, "ldevs": [0x1004], "host_groups": [{"port_id": "CL1-A", "ids": [1]}, {"port_id": "CL2-B", "ids": [1]}]}
+    a["vsm"]["outside"][0]["defined"] = True
+    a["vsm"]["groups"].append({"id": 7, "name": "x", "serial": "", "model": None, "ports": [], "host_groups": [["CL1-A", 1]]})
+    problems = "; ".join(p.vsm_work(plan, arrays, [])["problems"])
+    assert "LDEV 0x1004 is no longer free to add" in problems and "host group ID 1 on CL1-A is not free to use" in problems
+
+
+def test_host_group_ids_of_others_are_not_taken():
+    a = in_vsm(array("1", used_tb=1), 0x1000, numbers=(), groups=[group("CL1-A", 1, "x")])
+    a["vsm"]["groups"].append({"id": 7, "name": "x", "serial": "", "model": None, "ports": [], "host_groups": [["CL1-A", 2]]})
+    assert vsm_build(a=a)["host_groups"][0]["number"] == 3
+
+
+def test_unused_ldev_ids_are_looked_for_only_when_needed():
+    vsm = p.find_vsm("VSM-1", {"VSM-1": dict(VSMS["VSM-1"], virtual_ldev_ranges={"A": "0-0x5DB"})})
+    groups = [{"id": 4, "virtual_serial_number": "90001", "ldevs": [1]}, {"id": 5, "ldevs": [2]}]
+    free = [{"ldev_id": 1, "emulation_type": "NOT DEFINED", "virtual_ldev_id": 65534}]
+    assert p.vsm_spare_reads(vsm, groups, "A", free, 1) == p.vsm_spare_reads(vsm, groups, "B", free, 9) == p.vsm_spare_ids(vsm, groups, "A", free, [], 0) == []
+    assert p.vsm_spare_reads(vsm, groups, "A", free, 2) == [{"start_ldev_id": 0, "end_ldev_id": 999}, {"start_ldev_id": 1000, "end_ldev_id": 1499}]
+    assert p.vsm_spare_ids(vsm, groups, "A", free, [{"ldev_id": 3}], 2) == list(range(4, 25))
+
+
+def test_ranges_can_come_with_the_request():
+    bare = {"VSM-1": {"virtual_model": "VSP One B85", "virtual_serial": "90001"}}
+    with pytest.raises(p.AnsibleFilterError, match="no virtual LDEV ranges"):
+        p.find_vsm("VSM-1", bare)
+    want = {"A": [0x1000, 0x1FFF], "B": [0x2000, 0x2FFF]}
+    assert p.find_vsm("VSM-1", bare, "A 0x1000-0x1FFF\n\n B:  0x2000 - 0x2FFF ")["ranges"] == want
+    assert p.find_vsm("VSM-1", bare, VSMS["VSM-1"]["virtual_ldev_ranges"])["ranges"] == want
+    assert p.find_vsm("VSM-1", VSMS, "A 0x3000-0x3FFF")["ranges"] == {"A": [0x3000, 0x3FFF], "B": [0x2000, 0x2FFF]}
+    with pytest.raises(p.AnsibleFilterError, match="overlap"):
+        p.find_vsm("VSM-1", VSMS, "A 0x2000-0x2001")
+    with pytest.raises(p.AnsibleFilterError, match="names no VSM"):
+        p.find_vsm("none", VSMS, "A 1-2")
+
+
 def test_large_resource_group_is_read_in_pieces():
     vsm = p.find_vsm("VSM-1", VSMS)
     groups = [{"id": 4, "virtual_serial_number": "90001", "ldevs": list(range(0x1000, 0x1000 + 1500)) + [0x5000]}, {"id": 5, "ldevs": [1]}]
     assert p.vsm_reads(vsm, groups) == [{"start_ldev_id": 4096, "end_ldev_id": 5095}, {"start_ldev_id": 5096, "end_ldev_id": 6095},
                                         {"start_ldev_id": 0x5000, "end_ldev_id": 0x5000 + 999}]
-    unread = p.vsm_unread(vsm, groups, [{"ldev_id": 4096}], 1, [0x5000, 1])
+    unread = p.vsm_unread(vsm, groups, [{"ldev_id": 4096}], 1, [0x5000, 4096])
     assert unread == list(range(4097, 4118)) + [0x5000]
     assert p.vsm_reads(vsm, [dict(groups[0], ldevs=[7])]) == [{"resource_group_id": 4, "count": 1000}]
 
