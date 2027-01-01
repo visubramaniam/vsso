@@ -1,0 +1,20 @@
+---
+- name: Read the VSM back
+  ansible.builtin.include_tasks: vsm_compare.yml
+
+- name: Show where each volume ended up
+  ansible.builtin.debug:
+    msg: "{{ vsso_work.lines }}"
+
+- name: Report the result
+  ansible.builtin.assert:
+    that: gaps | length == 0
+    fail_msg: >-
+      Not finished. {{ gaps | join('; ') }}.
+      {{ 'The array said: ' ~ vsso_refused | join('; ') ~ '.' if vsso_refused else 'The array gave no reason.' }}
+      Fix the cause, then run this again with the same plan.
+    success_msg: >-
+      Done and read back from {{ plan.vsm.name }} on {{ plan.array.name }}: {{ plan.volumes | map(attribute='name') | join(', ') }}
+      in pool {{ plan.pool.pool_id }}, attached to {{ plan.servers | map(attribute='name') | join(', ') }}.
+  vars:
+    gaps: "{{ vsso_work.problems + vsso_work.left }}"

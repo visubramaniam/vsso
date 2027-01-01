@@ -1,19 +1,20 @@
 # VSSO smart provisioning
 
-Chooses an array, pool and ports for new volumes, shows the plan, and carries it out only after approval.
+Chooses an array, pool and ports for new volumes in a virtual storage machine (VSM), shows the plan, and carries it out only after approval.
 Ansible makes every change. VSP 360 is only read.
 
 The starting cluster is two similar arrays, ARRAY-B85-1 and ARRAY-B85-2, in the same data center. All names, serials and
 addresses in this folder are examples.
 
 **Status:** new volumes for one host, and adding more hosts to them, have worked from start to finish on a real VSP One Block 85 and real
-switches, run from a terminal. In Automation Platform, planning has worked there too.
+switches, run from a terminal. In Automation Platform, planning has worked there too. That was without a VSM. Provisioning in a VSM has only run
+against stand-ins, so do the [first VSM run](#first-vsm-run) with a small volume and a test host.
 
 ## How it works
 
 1. `playbooks/plan.yml` reads the arrays and VSP 360 and picks a placement. It changes nothing.
 2. A person reads the plan. It lists the choice, anything to check, and why each other pool and port was passed over.
-3. `playbooks/apply.yml` checks again, then zones the hosts, registers them, creates the volumes, attaches them and reads
+3. `playbooks/apply.yml` checks again, then zones the hosts, creates the volumes, gives the hosts access and reads
    everything back. If it stops partway, run it again with the same plan and it finishes only what is missing.
 
 ## Requests
@@ -32,7 +33,61 @@ array. The plan shows each volume's ID, its size and the hosts that already have
 every added host can write to them. List only the new hosts, or the whole cluster. Hosts that already have the volumes are left
 as they are. Pool limits are shown but do not stop the plan, because no space is used.
 
-### LUN IDs
+## Virtual storage machines
+
+Hosts see a VSM as one array with its own model and serial number. A volume inside it can move to another array of the VSM while hosts keep
+using it, which is what makes the arrays one pool of storage. `vsso_vsm` in `inventory/group_vars/all/vsm.yml` names the VSM volumes go in
+by default, and a request can choose another. `none` places volumes on an array itself, as before, and the plan then points out that no VSM was chosen.
+
+A request can use any VSM by giving its virtual serial number, and the range of virtual LDEV IDs each of its arrays may hand out:
+
+```
+vsso_vsm: "90001"
+vsso_virtual_ldev_ranges: |
+  ARRAY-B85-1 0x1000-0x1FFF
+  ARRAY-B85-2 0x2000-0x2FFF
+```
+
+The plan reads the VSM's model from the arrays. The VSM must already exist on all of its arrays, and the ranges must not overlap. Use the same
+ranges for a VSM every time.
+
+For VSMs you use often, list them in `vsso_vsms` in `vsm.yml` with a name, serial number, model and ranges. A request then needs only the name or
+the serial number. Ranges in a request replace the ones in `vsm.yml`, array by array.
+
+New volumes need undefined LDEV IDs in the VSM's resource group, and new hosts need unused host group IDs there on each of their ports.
+Whatever is missing is added to the VSM on the chosen array, and the plan lists those IDs before you approve:
+
+- LDEV IDs come from the array's virtual LDEV range, so choose a range whose LDEV IDs are free on that array too.
+- Only IDs that are not in use and belong to no other resource group are taken. LDEV 0 is never used.
+- IDs are added just before the lock described below, because the array refuses it while locked. If the run then stops, they stay in the VSM for the next one.
+
+| Step | Rule in a VSM |
+|---|---|
+| VSM | Each array with a range must report the serial number, all with the same model, and no other array in the cluster may hold the VSM. All of its arrays must be readable |
+| Array and pool | The same rules as below, among the arrays of the VSM. Only the host's volumes inside the VSM count for keeping them together |
+| LDEV ID | The lowest undefined one in the VSM, leaving out IDs that are set aside for global-active device. If there are too few, the lowest unused ones in the array's range |
+| Virtual LDEV ID | The LDEV ID itself if it is in the array's range and unused, otherwise the lowest unused one in the range. Every array is checked, because a moved volume keeps its ID |
+| Port | The same rules as below. The port also needs a free host group ID, and must not belong to another resource group |
+| Host group | The one in the VSM that already holds the host's WWN, or a new one, with an ID the VSM already has if possible, named after the host and the virtual serial. A group that also holds WWNs outside the request is refused |
+| LUN ID | The lowest one free on every host in the request, and the same for all of them. An existing volume keeps the one it has |
+
+Apply works with LDEVs and host groups here. The array's own server objects are not used, because they do not support a VSM that was set
+up by hand. New host groups get the host mode and options Hitachi sets by default for the operating system, plus any in `vsso_host_os_options`.
+Apply checks every ID again, and then once more while it holds a lock on the array's resource groups. Others cannot change them during that time,
+usually a minute or two. `vsso_vsm_lock: false` turns the lock off.
+
+### First VSM run
+
+1. Plan one small volume for a test host, and compare the LDEV, virtual LDEV and host group IDs in the plan with the array.
+2. Apply it. Then check on the host that the disk shows the VSM's serial number, and that every path is active.
+3. Run apply again with the same plan. It should change nothing.
+
+If creating a host group fails because no host group ID is free, check the meta_resource group too: Hitachi's module wants one free there
+on the same port, even though it uses the one from the VSM.
+
+## LUN IDs without a VSM
+
+In a VSM the plan chooses LUN IDs, so this section does not apply.
 
 VMware requires a shared volume to have the same LUN ID on every host. The array chooses the IDs, and the interface these
 playbooks use cannot ask for one. So the volumes are attached in one order to all hosts, starting from the IDs in use today. New hosts
@@ -81,7 +136,8 @@ site then comes first. Neither is set today.
 4. Copy `group_vars/all/vault.yml.example` to `vault.yml` beside it, fill it in, and encrypt it with `ansible-vault`. Use a read-only VSP 360 account.
 5. Hitachi's modules send usage data to Hitachi by default. To opt out, run the collection's `accept_user_consent.yml`
    playbook with its argument set to No.
-6. Review the limits in `group_vars/all/policy.yml`. These are starting values:
+6. In `group_vars/all/vsm.yml`, set the default VSM and describe the VSMs you use often. For no default, set `vsso_vsm: none` and empty `vsso_vsms`.
+7. Review the limits in `group_vars/all/policy.yml`. These are starting values:
 
 | Setting | Value |
 |---|---|
@@ -122,11 +178,11 @@ creates everything, so your addresses and logins never pass through this reposit
 - Each host WWN gets its own new zone. The existing peer zones are not changed. Set `vsso_zoning_enabled: false` to leave
   zoning to someone else.
 - Odd CL port numbers belong to controller 1 and even ones to controller 2. `vsso_port_layout` overrides this.
-- Each host is either new or already registered as a server on the array under the same name.
+- Without a VSM, each host is either new or already registered as a server on the array under the same name.
 
 ## Adding an array later
 
-Move its entry into `vsso_arrays` in `inventory/hosts.yml` and add its login to the vault. ARRAY-B28-1 is already listed under
+Move its entry into `vsso_arrays` in `inventory/hosts.yml` and add its login to the vault. If it holds a VSM, give it a range in `vsm.yml`. ARRAY-B28-1 is already listed under
 `vsso_later_arrays`. Check its load data and port map first.
 
 ## Tests

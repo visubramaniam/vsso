@@ -1,14 +1,4 @@
 ---
-- name: Check the capacity saving setting
-  ansible.builtin.assert:
-    that: saving in ['compression', 'deduplication_and_compression']
-    fail_msg: >-
-      Nothing was changed. vsso_capacity_saving is '{{ saving }}', but VSP One Block arrays only attach volumes with
-      capacity saving on. Use compression or deduplication_and_compression.
-    quiet: true
-  vars:
-    saving: "{{ vsso_capacity_saving | default('compression', true) }}"
-
 - name: Read the array's identity
   hitachivantara.vspone_block.vsp.hv_storagesystem_facts:
     connection_info: "{{ vsso_connection }}"

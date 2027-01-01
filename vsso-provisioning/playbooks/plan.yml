@@ -52,7 +52,7 @@
           hitachivantara.vspone_block.vsp.hv_hg_facts:
             connection_info: "{{ vsso_connection }}"
             spec:
-              query: "{{ ['wwns', 'ldevs'] if vsso_port_balance == 'volumes' else ['wwns'] }}"
+              query: "{{ ['wwns', 'ldevs'] if vsso_port_balance == 'volumes' or request.vsm else ['wwns'] }}"
               port_ids: "{{ mapped_ports }}"
           register: host_groups
           when: mapped_ports | length > 0
@@ -60,6 +60,13 @@
             mapped_ports: >-
               {{ ports.ansible_facts.port_data | selectattr('port_type', 'equalto', 'FIBRE')
                  | map(attribute='port_id') | select('in', vsso_port_fabrics) | list }}
+
+        - name: Read the VSM
+          ansible.builtin.include_tasks: tasks/vsm_read.yml
+          when: request.vsm is mapping
+          vars:
+            vsm: "{{ request.vsm }}"
+            vsm_new_count: "{{ 0 if request.volumes.existing else request.volumes.count }}"
 
         - name: Read servers
           hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
@@ -130,6 +137,7 @@
                 {%- endfor -%}
                 {{ out }}
               volumes: "{{ details.results | map(attribute='ansible_facts.volumes') | list }}"
+              vsm: "{{ vsso_vsm_array.vsm if request.vsm else none }}"
       rescue:
         - name: Leave this array out
           ansible.builtin.set_fact:

@@ -1,0 +1,29 @@
+# Compares the VSM with the plan. vsso_work then says what stops the plan and what is left to do. Takes vsm_connection.
+- name: Read the VSM on the chosen array
+  ansible.builtin.include_tasks: vsm_read.yml
+  vars:
+    vsm: "{{ plan.vsm }}"
+    vsm_ldev_ids: "{{ plan.volumes | map(attribute='id') | list }}"
+
+- name: Read the host groups on the planned ports
+  hitachivantara.vspone_block.vsp.hv_hg_facts:
+    connection_info: "{{ vsm_connection | default(vsso_connection) }}"
+    spec:
+      query: [wwns, ldevs]
+      port_ids: "{{ plan.host_groups | map(attribute='port_id') | unique | list }}"
+  register: vsm_host_groups
+
+- name: Read the pool
+  hitachivantara.vspone_block.vsp.hv_storagepool_facts:
+    connection_info: "{{ vsm_connection | default(vsso_connection) }}"
+    spec:
+      pool_id: "{{ plan.pool.pool_id }}"
+  register: vsm_pools
+
+- name: Work out what is left to do
+  ansible.builtin.set_fact:
+    vsso_work: "{{ plan | vsso_vsm_work(arrays, vsm_host_groups.ansible_facts.hostGroups, pool, vsso_policy) }}"
+  vars:
+    members: "{{ plan.vsm.ranges.keys() | list }}"
+    arrays: "{{ dict(members | zip(members | map('extract', hostvars, 'vsso_vsm_array'))) }}"
+    pool: "{{ [vsm_pools.ansible_facts.storage_pool] | flatten | selectattr('pool_id', 'equalto', plan.pool.pool_id) | first }}"

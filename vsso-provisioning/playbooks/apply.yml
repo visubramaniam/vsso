@@ -1,5 +1,5 @@
 ---
-# Carries out an approved plan: zone, register the hosts, create volumes, attach, read back.
+# Carries out an approved plan: zone, register the hosts, create volumes, attach, read back. In a VSM, hosts get host groups instead.
 # Safe to run again with the same plan: finished steps are recognised and skipped.
 - name: Check the plan
   hosts: localhost
@@ -45,6 +45,40 @@
           {{ groups['vsso_switches'] | default([]) | map('extract', hostvars)
              | selectattr('vsso_fabric', 'in', plan.zones.keys() | list) | map(attribute='inventory_hostname') | list }}
 
+    - name: Select every array of the VSM in the plan
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: vsso_vsm_arrays
+      loop: "{{ plan.vsm.ranges.keys() | list if plan.vsm else [] }}"
+      changed_when: false
+
+# A virtual LDEV ID may be used once across all arrays of a VSM, so all of them are read.
+- name: Read the VSM on each of its arrays
+  hosts: vsso_vsm_arrays
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    plan: "{{ hostvars['localhost'].plan }}"
+  tasks:
+    - name: Read the array's identity
+      hitachivantara.vspone_block.vsp.hv_storagesystem_facts:
+        connection_info: "{{ vsso_connection }}"
+      register: system
+
+    - name: Check that the address belongs to this array
+      ansible.builtin.assert:
+        that: system.ansible_facts.storage_system.serial_number | string == vsso_serial | string
+        fail_msg: >-
+          Nothing was changed. {{ inventory_hostname }} should be serial {{ vsso_serial }}, but the address answers as
+          {{ system.ansible_facts.storage_system.serial_number }}
+        quiet: true
+
+    - name: Read the VSM
+      ansible.builtin.include_tasks: tasks/vsm_read.yml
+      vars:
+        vsm: "{{ plan.vsm }}"
+        vsm_ldev_ids: "{{ plan.volumes | map(attribute='id') | list if inventory_hostname == plan.array.name else [] }}"
+
 - name: Check that the array still matches the plan
   hosts: vsso_target_array
   gather_facts: false
@@ -52,8 +86,18 @@
   vars:
     plan: "{{ hostvars['localhost'].plan }}"
   tasks:
+    - name: Check the capacity saving setting
+      ansible.builtin.assert:
+        that: saving in ['compression', 'deduplication_and_compression']
+        fail_msg: >-
+          Nothing was changed. vsso_capacity_saving is '{{ saving }}', but VSP One Block arrays only attach volumes with
+          capacity saving on. Use compression or deduplication_and_compression.
+        quiet: true
+      vars:
+        saving: "{{ vsso_capacity_saving | default('compression', true) }}"
+
     - name: Check the array
-      ansible.builtin.import_tasks: tasks/precheck_array.yml
+      ansible.builtin.include_tasks: "tasks/{{ 'vsm_precheck' if plan.vsm else 'precheck_array' }}.yml"
 
 - name: Check that the switches are ready
   hosts: vsso_target_switches
@@ -82,7 +126,7 @@
   vars:
     plan: "{{ hostvars['localhost'].plan }}"
   tasks:
-    - name: Register the hosts, then create and attach volumes
-      ansible.builtin.import_tasks: tasks/provision.yml
+    - name: Create the volumes and give the hosts access
+      ansible.builtin.include_tasks: "tasks/{{ 'vsm_provision' if plan.vsm else 'provision' }}.yml"
     - name: Read everything back
-      ansible.builtin.import_tasks: tasks/verify.yml
+      ansible.builtin.include_tasks: "tasks/{{ 'vsm_verify' if plan.vsm else 'verify' }}.yml"

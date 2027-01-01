@@ -1,0 +1,11 @@
+---
+- name: Compare the VSM with the plan
+  ansible.builtin.include_tasks: vsm_compare.yml
+
+- name: Check that the VSM still matches the plan
+  ansible.builtin.assert:
+    that: vsso_work.problems | length == 0
+    fail_msg: >-
+      {{ vsm_unchanged | default('Nothing was changed') }}. {{ plan.vsm.name }} differs from the plan: {{ vsso_work.problems | join('; ') }}.
+      Make a new plan, unless you can put this right.
+    quiet: true

@@ -32,6 +32,28 @@
       ]
     },
     {
+      "question_name": "VSM",
+      "question_description": "The virtual storage machine to place the volumes in: its virtual serial number, or a name from the settings. Enter none for the array itself",
+      "required": true,
+      "type": "text",
+      "variable": "vsso_vsm",
+      "min": 0,
+      "max": 1024,
+      "default": "none",
+      "choices": ""
+    },
+    {
+      "question_name": "Virtual LDEV ranges",
+      "question_description": "One array per line, with its first and last ID. Example: ARRAY-B85-1 0x1000-0x1FFF. Needed for a VSM given by serial number. Leave empty to use ranges from the settings",
+      "required": false,
+      "type": "textarea",
+      "variable": "vsso_virtual_ldev_ranges",
+      "min": 0,
+      "max": 4096,
+      "default": "",
+      "choices": ""
+    },
+    {
       "question_name": "Volumes already exist",
       "question_description": "Yes gives these hosts existing volumes, found by name, and creates none",
       "required": true,

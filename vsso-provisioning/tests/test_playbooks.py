@@ -67,7 +67,7 @@ class Lab(object):
         self.hosts.update({n: {"vsso_switch_address": "s%d" % (i + 1), "vsso_zone_cfg": "prod", "vsso_fabric_switches": ["sw-far", "10:00:00:00:00:00:00:aa"]}
                            for i, n in enumerate(("SWITCH-A1", "SWITCH-B1"))})
         self.mixed = True  # adds ARRAY-B28-1 to the cluster
-        self.extra = {"vsp360_url": self.vsp360.url, "vsp360_ca_path": self.vsp360.cert, "vsso_window_days": 1,
+        self.extra = {"vsp360_url": self.vsp360.url, "vsp360_ca_path": self.vsp360.cert, "vsso_window_days": 1, "vsso_vsm": "none",
                       "vsso_plan_file": str(self.plan_file), "vault_vsp360_client_id": "client-x",
                       "vault_vsp360_client_secret": "s3cret", "vault_vsso_arrays": {n: login for n in names},
                       "vault_vsso_switches": {n: login for n in ("SWITCH-A1", "SWITCH-B1")}}
@@ -124,6 +124,21 @@ def planned(lab, saved_plan):
     return lab
 
 
+def add_vsm(state):
+    """Put VSM-1 on both B85 arrays, with five LDEV IDs and two host group IDs on each port. The first array already holds a volume."""
+    for address, first in (("a1", 0x1000), ("a2", 0x2000)):
+        array = state["arrays"][address]
+        array["ldevs"] = {}
+        array["resource_groups"] = [
+            {"id": 3, "name": "other", "virtual_serial_number": array["serial"], "virtual_model": array["model"], "ldevs": [1], "host_groups": [], "ports": []},
+            {"id": 4, "name": "vsm", "virtual_serial_number": "90001", "virtual_model": "VSP One B85", "ldevs": list(range(first, first + 5)),
+             "host_groups": [{"port_id": p, "id": n} for p in FC for n in (5, 6)], "ports": []}]
+        # A volume that has moved keeps the virtual LDEV ID of the array it came from.
+        array["ldevs"][str(first)] = {"name": "moved", "emulation_type": "OPEN-V-CVS", "pool_id": 0, "virtual_ldev_id": 0x2001 if address == "a1" else 0x1001,
+                                      "total_capacity_in_mb": 1024.0, "resource_group_id": 4, "deduplication_compression_mode": "compression",
+                                      "is_data_reduction_share_enabled": True}
+
+
 def ok(done):
     assert done.returncode == 0, done.stdout[-6000:] + done.stderr[-2000:]
     return done
@@ -165,7 +180,7 @@ def test_starting_pair_is_placed_by_load(lab):
     lab.mixed = False
     ok(lab.run("plan"))
     plan = lab.plan()
-    assert plan["array"]["name"] == "ARRAY-B85-2" and not plan["flags"]
+    assert plan["array"]["name"] == "ARRAY-B85-2" and [f.split(",")[0] for f in plan["flags"]] == ["no VSM was chosen"]
     assert {r["array"] for r in plan["considered_pools"]} == {"ARRAY-B85-1", "ARRAY-B85-2"}
     assert "800003" not in json.dumps(lab.vsp360.queries)
 
@@ -437,3 +452,117 @@ def test_volume_that_cannot_be_read_leaves_the_array_out(lab):
     lab.change(lambda s: s.update(fail=["read"]))
     done = ok(lab.run("plan"))
     assert lab.plan()["array"]["name"] == "ARRAY-B85-1" and "exists, but could not be read" in done.text
+
+
+@pytest.fixture(scope="session")
+def saved_vsm_plan(tmp_path_factory, collections):
+    first = Lab(tmp_path_factory.mktemp("vsm_plan"), collections)
+    first.change(add_vsm)
+    text = ok(first.run("plan", CLUSTER, vsso_vsm="VSM-1", vsso_paths_per_hba=1)).text
+    return first.plan_file.read_text(), text
+
+
+@pytest.fixture
+def vsm_planned(lab, saved_vsm_plan):
+    """A lab where a plan for three hosts in VSM-1 has already been made."""
+    lab.change(add_vsm)
+    lab.plan_file.write_text(saved_vsm_plan[0])
+    return lab
+
+
+def test_vsm_gets_volumes_and_host_groups(vsm_planned, saved_vsm_plan):
+    lab, text = vsm_planned, saved_vsm_plan[1]
+    assert "ARRAY-B85-2, pool 0 (Main) in VSM-1" in text and "the array is not part of VSM-1" in text
+    # 0x2001 is used in the VSM by a volume on the other array, so the LDEV with that ID gets another virtual one.
+    assert "cluster01_ds001: LDEV 0x2001, virtual LDEV 0x2000, LUN 0 on every host" in text
+    assert "cluster01_ds002: LDEV 0x2002, virtual LDEV 0x2002, LUN 1 on every host" in text
+    other = lab.read()["arrays"]["a1"]
+    done = ok(lab.run("apply", CLUSTER, vsso_approved=True))
+    assert "Done and read back from VSM-1 on ARRAY-B85-2" in done.text and "token-4b1d" not in done.stdout + done.stderr
+    state = lab.read()
+    array = state["arrays"]["a2"]
+    assert state["arrays"]["a1"] == other and not array["servers"] and not array["volumes"] and array["lock"] is None
+    made = {v["name"]: v for v in array["ldevs"].values()}
+    assert [made[n]["virtual_ldev_id"] for n in ("cluster01_ds001", "cluster01_ds002")] == [0x2000, 0x2002]
+    assert all(made[n]["deduplication_compression_mode"] == "compression" and made[n]["is_data_reduction_share_enabled"]
+               for n in ("cluster01_ds001", "cluster01_ds002"))
+    groups = array["host_groups"]
+    assert len(groups) == 6 and {g["host_group_name"] for g in groups} == {"esx-01_90001", "esx-02_90001", "esx-03_90001"}
+    assert all(g["lun_paths"] == [{"ldev_id": 0x2001, "lun": 0}, {"ldev_id": 0x2002, "lun": 1}] for g in groups)
+    assert all(g["host_mode"] == "VMWARE_EXTENSION" and g["options"] == [54, 63, 68, 110] for g in groups)
+    lab.change(lambda s: s.update(calls=[]))
+    ok(lab.run("apply", CLUSTER, vsso_approved=True))
+    again = lab.read()
+    assert again["arrays"] == state["arrays"] and {c[0] for c in again["calls"]} == {"hv_resource_group_lock"}
+
+
+def test_vsm_run_that_was_cut_off_is_finished(vsm_planned):
+    lab = vsm_planned
+    lab.change(lambda s: s.update(fail=["virtual"]))
+    failed(lab.run("apply", CLUSTER, vsso_approved=True), "refused the virtual LDEV ID")
+    half = lab.read()["arrays"]["a2"]
+    assert half["lock"] is None, "the lock is released after a failure"
+    assert half["ldevs"][str(0x2001)]["virtual_ldev_id"] == 65534
+    lab.change(lambda s: s.update(fail=["attach"]))
+    failed(lab.run("apply", CLUSTER, vsso_approved=True), "lacks volume cluster01_ds001")
+    lab.change(lambda s: s.update(fail=[]))
+    ok(lab.run("apply", CLUSTER, vsso_approved=True))
+    assert lab.read()["arrays"]["a2"]["ldevs"][str(0x2001)]["virtual_ldev_id"] == 0x2000
+
+
+@pytest.mark.parametrize("address, change, message", [
+    ("a1", lambda a: a["ldevs"][str(0x1000)].update(virtual_ldev_id=0x2002), "virtual LDEV ID 0x2002 is now used by ARRAY-B85-1 LDEV 0x1000"),
+    ("a2", lambda a: a["ldevs"].update({str(0x2002): dict(a["ldevs"][str(0x2000)], name="new", virtual_ldev_id=0x2002)}), "LDEV 0x2002 is now in use as 'new'")])
+def test_vsm_changed_since_the_plan(vsm_planned, address, change, message):
+    lab = vsm_planned
+    lab.change(lambda s: change(s["arrays"][address]))
+    failed(lab.run("apply", CLUSTER, vsso_approved=True), message)
+    assert lab.read()["calls"] == []
+
+
+def test_vsm_without_free_ids_gets_them(lab):
+    def empty(state):
+        add_vsm(state)
+        for address in ("a1", "a2"):
+            group = state["arrays"][address]["resource_groups"][1]
+            group.update(ldevs=group["ldevs"][:1], host_groups=[])
+    lab.change(empty)
+    ranges = "ARRAY-B85-1 0x1000-0x10FF\nARRAY-B85-2 0x2000-0x2FFF"
+    text = ok(lab.run("plan", vsso_vsm="90001", vsso_vsms={}, vsso_paths_per_hba=1, vsso_virtual_ldev_ranges=ranges)).text
+    assert "Unused IDs to add to the VSM first: LDEV 0x2001, LDEV 0x2002, host group 1 on CL1-A, host group 1 on CL2-B" in text
+    lab.change(lambda s: s.update(fail=["add"]))
+    failed(lab.run("apply", vsso_approved=True), "No volume or host group was created. LDEV ID 0x2001 is not in VSM 90001; LDEV ID 0x2002 is not in VSM 90001")
+    half = lab.read()["arrays"]["a2"]
+    assert len(half["ldevs"]) == 1 and not half["host_groups"] and half["lock"] is None
+    lab.change(lambda s: s.update(fail=[]))
+    ok(lab.run("apply", vsso_approved=True))
+    state = lab.read()
+    group = state["arrays"]["a2"]["resource_groups"][1]
+    assert group["ldevs"] == [0x2000, 0x2001, 0x2002] and sorted(h["port_id"] for h in group["host_groups"]) == ["CL1-A", "CL2-B"]
+    assert all(len(g["lun_paths"]) == 2 for g in state["arrays"]["a2"]["host_groups"]) and len(state["arrays"]["a2"]["host_groups"]) == 2
+    ok(lab.run("apply", vsso_approved=True))
+    assert lab.read()["arrays"] == state["arrays"]
+
+
+def test_hosts_join_volumes_in_a_vsm(vsm_planned):
+    lab = vsm_planned
+
+    def share(state):
+        array = state["arrays"]["a2"]
+        volume = array["ldevs"][str(0x2000)]
+        volume["name"] = "old_ds001"
+        array["host_groups"].append({"port_id": "CL1-A", "host_group_id": 5, "host_group_name": "esx-09", "host_mode": "VMWARE_EX", "resource_group_id": 4,
+                                     "wwns": [{"id": "1000000000000099"}], "lun_paths": [{"ldev_id": 0x2000, "lun": 7}]})
+        # A large resource group is read in pieces.
+        array["resource_groups"][1]["ldevs"] += list(range(0x3000, 0x3000 + 1500))
+    lab.change(share)
+    joining = dict(vsso_vsm="VSM-1", vsso_use_existing_volumes=True, vsso_volume_base_name="old_ds", vsso_volume_count=1, vsso_paths_per_hba=1)
+    assert "old_ds001: LDEV 0x2000, virtual LDEV 0x1001, LUN 7 on every host" in ok(lab.run("plan", CLUSTER, **joining)).text
+    ok(lab.run("apply", CLUSTER, vsso_approved=True))
+    array = lab.read()["arrays"]["a2"]
+    assert len(array["ldevs"]) == 1 and len(array["host_groups"]) == 7
+    assert all(g["lun_paths"] == [{"ldev_id": 0x2000, "lun": 7}] for g in array["host_groups"])
+
+
+def test_undefined_vsm_stops_first(lab):
+    failed(lab.run("plan", vsso_vsm="VSM-9"), "vsso_vsms has no VSM named 'VSM-9'. It has: VSM-1")

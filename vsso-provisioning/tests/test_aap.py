@@ -82,6 +82,24 @@ def test_form_starts_from_the_inventory_limits():
     assert spec["vsso_window_days"] == 3 and spec["vsso_pool_busy_limit_pct"] == 50 and spec["vsso_hosts"] == ""
 
 
+def test_form_takes_any_vsm_and_names_the_known_ones():
+    def question(variables):
+        return next(q for q in controller_form(load("survey.json"), variables)["spec"] if q["variable"] == "vsso_vsm")
+    listed = question(controller_inventory(HOSTS)["variables"])
+    assert listed["type"] == "text" and listed["default"] == "VSM-1" and listed["question_description"].endswith("already set up: VSM-1")
+    assert question({}) == question({"vsso_vsm": "", "vsso_vsms": None}) and question({})["default"] == "none"
+    assert question({"vsso_vsm": 90002})["default"] == "90002"
+
+
+def test_unknown_vsm_is_refused():
+    settings = controller_inventory(HOSTS)
+    settings["variables"]["vsso_vsm"] = "VSM-7"
+    assert "vsso_vsm is VSM-7, which is not in vsso_vsms and is not a serial number" in controller_problems(settings, ARRAYS, SWITCHES)
+    for fine in ("VSM-1", 90002, "none", "", None):
+        settings["variables"]["vsso_vsm"] = fine
+        assert not any("vsso_vsm" in p for p in controller_problems(settings, ARRAYS, SWITCHES))
+
+
 def test_image_and_requirements_agree():
     with open(os.path.join(ROOT, "requirements.yml")) as handle:
         wanted = yaml.safe_load(handle)["collections"]
