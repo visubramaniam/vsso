@@ -7,16 +7,19 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import jinja2
 import pytest
 import yaml
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path[:0] = [os.path.dirname(__file__), os.path.join(ROOT, "aap", "filter_plugins")]
+sys.path[:0] = [os.path.dirname(__file__), os.path.join(ROOT, "aap", "filter_plugins"), os.path.join(ROOT, "filter_plugins")]
 from ansible.errors import AnsibleFilterError  # noqa: E402
 from test_playbooks import Lab, collections, ok, pytestmark as needs_collections  # noqa: E402,F401
 from vsso_controller import controller_form, controller_inventory, controller_problems  # noqa: E402
+from vsso_form import form_answers  # noqa: E402
 
 HOSTS = os.path.join(ROOT, "inventory", "hosts.yml")
 LOGIN = {"username": "svc", "password": "p:w #{9} '\"\\x"}
@@ -32,6 +35,12 @@ class CallbackModule(CallbackBase):
         with open(os.environ["VSSO_STATS"], "w") as handle:
             json.dump(stats.custom.get("_run", {}), handle)
 """
+
+
+# Everything from the form and from earlier steps is marked unsafe. Newer ansible-core versions then guess its type again.
+class Unsafe(yaml.SafeDumper):
+    def represent_data(self, value):
+        return self.represent_scalar("!unsafe", value) if isinstance(value, str) else super().represent_data(value)
 
 
 def load(name):
@@ -79,6 +88,64 @@ def test_image_and_requirements_agree():
     assert load("execution-environment.yml")["dependencies"]["galaxy"]["collections"] == wanted
 
 
+def test_portal_form_has_no_requester_question():
+    names = [q["variable"] for q in controller_form(load("survey.json"), {}, ["vsso_requested_by"])["spec"]]
+    assert "vsso_requested_by" not in names and "vsso_hosts" in names
+
+
+def test_answers_get_the_types_the_form_wants():
+    values = {"vsso_use_existing_volumes": False, "vsso_volume_base_name": 123, "vsso_volume_count": "2", "vsso_approved": True}
+    assert form_answers(load("survey.json"), values, vsso_requested_by="ann") == {
+        "vsso_use_existing_volumes": "No", "vsso_volume_base_name": "123", "vsso_volume_count": 2, "vsso_requested_by": "ann"}
+
+
+@pytest.mark.parametrize("wwn, visible, message", [
+    ("10:00:00:00:00:00:00:01", 1, "Request 42 is started"),
+    ("10:00:00:00:00:00:00:01", 0, "Give it Execute on that workflow"),
+    ("10:00", 1, "is not a WWN")])
+def test_portal_request_starts_the_workflow(tmp_path, wwn, visible, message):
+    sent = []
+
+    class Controller(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, body):
+            self.send_response(status if self.headers["Authorization"] == "Basic cG9ydGFsOnB3LTlmM2s=" else 401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_GET(self):
+            self.reply(200, {"count": visible, "results": [{"id": 7}] * visible})
+
+        def do_POST(self):
+            sent.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.reply(201, {"id": 42})
+
+    server = HTTPServer(("localhost", 0), Controller)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    hosts = "esx-01 %s Fabric-A\nesx-02 10:00:00:00:00:00:00:02 Fabric-A" % wwn
+    (tmp_path / "answers.yml").write_text(yaml.dump({
+        "vsso_hosts": hosts, "vsso_host_os": "VMware", "vsso_use_existing_volumes": "No", "vsso_volume_base_name": "123",
+        "vsso_volume_start_number": 1, "vsso_volume_count": 2, "vsso_volume_capacity_gb": 10, "awx_user_name": "ann"}, Dumper=Unsafe))
+    done = subprocess.run(
+        [os.path.join(os.path.dirname(sys.executable), "ansible-playbook"), "-i", "localhost,", "-e", "@%s" % (tmp_path / "answers.yml"),
+         "vsso-provisioning/playbooks/request.yml"], cwd=os.path.join(ROOT, ".."), capture_output=True, text=True,
+        env=dict(os.environ, ANSIBLE_CONFIG=os.path.join(ROOT, "..", "ansible.cfg"), HOME=str(tmp_path), PYTHONWARNINGS="ignore",
+                 CONTROLLER_HOST="http://localhost:%d/" % server.server_port, CONTROLLER_USERNAME="portal",
+                 CONTROLLER_PASSWORD="pw-9f3k", CONTROLLER_VERIFY_SSL="False", no_proxy="localhost", NO_PROXY="localhost"))
+    server.shutdown()
+    # The portal picks messages out of output that looks like this.
+    assert '"msg": "' in done.stdout and message in done.stdout and "pw-9f3k" not in done.stdout + done.stderr
+    assert (done.returncode == 0) == bool(sent) == (message == "Request 42 is started")
+    if sent:
+        path, body = sent[0]
+        assert path.endswith("/workflow_job_templates/7/launch/")
+        assert body["extra_vars"]["vsso_hosts"] == hosts and body["extra_vars"]["vsso_requested_by"] == "ann"
+        assert body["extra_vars"]["vsso_use_existing_volumes"] == "No" and body["extra_vars"]["vsso_volume_base_name"] == "123"
+
+
 @needs_collections
 def test_plan_and_apply_as_controller_jobs(tmp_path, collections):  # noqa: F811
     lab = Lab(tmp_path, collections)
@@ -104,11 +171,6 @@ def test_plan_and_apply_as_controller_jobs(tmp_path, collections):  # noqa: F811
     answers.update(vsso_volume_base_name="cluster01_ds", vsso_volume_count=2, vsso_window_days=1, vsso_hosts=(
         "esx-01 10:00:00:00:00:00:00:01 Fabric-A 10:00:00:00:00:00:00:02 Fabric-B\n"
         "esx-02 10:00:00:00:00:00:00:03 Fabric-A 10:00:00:00:00:00:00:04 Fabric-B"))
-
-    # Everything from the form and from earlier steps is marked unsafe. Newer ansible-core versions then guess its type again.
-    class Unsafe(yaml.SafeDumper):
-        def represent_data(self, value):
-            return self.represent_scalar("!unsafe", value) if isinstance(value, str) else super().represent_data(value)
 
     (tmp_path / "stats").mkdir()
     (tmp_path / "stats" / "keep_stats.py").write_text(KEEP_STATS)

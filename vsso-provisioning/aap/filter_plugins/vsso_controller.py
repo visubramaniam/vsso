@@ -89,9 +89,9 @@ def controller_problems(inventory, array_logins, switch_logins):
     return problems
 
 
-def controller_form(form, variables):
+def controller_form(form, variables, leave_out=()):
     """Use the inventory's own limits as the defaults on the form, because what the form sends overrides the inventory."""
-    spec = [dict(q, default=variables.get(q["variable"], q["default"])) for q in form["spec"]]
+    spec = [dict(q, default=variables.get(q["variable"], q["default"])) for q in form["spec"] if q["variable"] not in leave_out]
     return dict(form, spec=spec)
 
 

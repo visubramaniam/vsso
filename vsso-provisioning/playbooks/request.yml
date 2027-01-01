@@ -1,0 +1,55 @@
+---
+# Starts the workflow with the answers on this job's own form. For the automation portal, which shows job templates but not workflows.
+# It changes nothing itself: the workflow makes the plan and waits for approval as usual.
+- name: Send the request to the workflow
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    vsso_workflow: VSSO smart provisioning
+    vsso_workflow_organization: Default
+    platform: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/+$', '') }}"
+    form: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../aap/survey.json') | from_json }}"
+    names: "{{ query('ansible.builtin.varnames', '^vsso_') | intersect(form.spec | map(attribute='variable') | list) }}"
+  module_defaults:
+    ansible.builtin.uri:
+      url_username: "{{ lookup('ansible.builtin.env', 'CONTROLLER_USERNAME') }}"
+      url_password: "{{ lookup('ansible.builtin.env', 'CONTROLLER_PASSWORD') }}"
+      force_basic_auth: true
+      validate_certs: "{{ lookup('ansible.builtin.env', 'CONTROLLER_VERIFY_SSL') | default('true', true) | bool }}"
+  tasks:
+    - name: Check the request
+      ansible.builtin.import_tasks: tasks/request.yml
+
+    - name: Find the workflow
+      ansible.builtin.uri:
+        url: "{{ platform }}/api/controller/v2/workflow_job_templates/?{{ wanted | urlencode }}"
+      register: found
+      vars:
+        wanted: {name: "{{ vsso_workflow }}", organization__name: "{{ vsso_workflow_organization }}"}
+
+    - name: Check that the portal's user can see the workflow
+      ansible.builtin.assert:
+        that: found.json.count == 1
+        fail_msg: >-
+          Nothing was started. The user {{ lookup('ansible.builtin.env', 'CONTROLLER_USERNAME') }} cannot see the workflow
+          {{ vsso_workflow }}. Give it Execute on that workflow.
+        quiet: true
+
+    - name: Start the workflow
+      ansible.builtin.uri:
+        url: "{{ platform }}/api/controller/v2/workflow_job_templates/{{ found.json.results[0].id }}/launch/"
+        method: POST
+        body_format: json
+        body:
+          extra_vars: "{{ form | vsso_form_answers(dict(names | zip(values)), vsso_requested_by=awx_user_name | default('unknown')) }}"
+        status_code: 201
+      register: started
+      vars:
+        values: "{{ query('ansible.builtin.vars', *names) }}"
+
+    - name: Show where to follow it
+      ansible.builtin.debug:
+        msg: >-
+          Request {{ started.json.id }} is started. It makes a plan, then waits for an approver. Nothing changes before that.
+          Follow it at {{ platform }}/execution/jobs/workflow/{{ started.json.id }}/output

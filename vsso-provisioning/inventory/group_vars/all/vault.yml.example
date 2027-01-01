@@ -8,3 +8,5 @@ vault_vsso_arrays:
 vault_vsso_switches:
   SWITCH-A1: {username: "", password: ""}
   SWITCH-B1: {username: "", password: ""}
+# Only for the automation portal: the user that starts the workflow. See aap/README.md.
+# vault_vsso_portal_user: {username: "", password: ""}

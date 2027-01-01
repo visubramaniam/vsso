@@ -178,6 +178,11 @@
       ansible.builtin.set_fact:
         vsso_plan: "{{ vsso_request | vsso_build_plan(arrays, load.arrays, vsso_policy, unread=unread) }}"
 
+    - name: Show who asked
+      ansible.builtin.debug:
+        msg: "{{ 'Requested by ' ~ vsso_requested_by ~ '. ' if vsso_requested_by | default('') else '' }}Started in Automation Platform by {{ awx_user_name }}."
+      when: awx_user_name is defined
+
     - name: Show the plan
       ansible.builtin.debug:
         msg: "{{ vsso_plan | vsso_plan_text }}"
