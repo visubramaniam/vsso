@@ -592,14 +592,14 @@ def test_vsm_by_serial_number():
 
 def test_vsm_by_resource_group_name():
     def find(name, vsms=None, ranges="A 0x1000-0x1FFF\nB 0x2000-0x2FFF", **more):
-        groups = {"A": [{"name": "meta_resource", "virtual_serial_number": "50001"}, {"name": "90001-VSPOneB85", "virtual_serial_number": "90001"},
+        groups = {"A": [{"name": "meta_resource", "virtual_serial_number": "50001"}, {"name": "example-vsm", "virtual_serial_number": "90001"},
                         {"name": "plain", "virtual_serial_number": None}, {"name": "twice", "virtual_serial_number": "90001"}],
                   "B": [{"name": "other_name", "virtual_serial_number": 90001}, {"name": "twice", "virtual_serial_number": "90002"}]}
         return p.name_vsm(p.find_vsm(name, vsms, ranges), groups, {"A": 50001, "B": "50002"}, vsms, ranges)
     want = p.find_vsm("VSM-1", VSMS)
-    assert find("90001-VSPOneB85") == dict(want, name="90001-VSPOneB85", model="")
+    assert find("example-vsm") == dict(want, name="example-vsm", model="")
     assert find("other_name", VSMS, None) == dict(want, name="other_name")
-    for name, message in (("nope", "no VSM is named 'nope'.*90001-VSPOneB85 on A .90001."), ("meta_resource", "on A does not belong to a VSM"),
+    for name, message in (("nope", "no VSM is named 'nope'.*example-vsm on A .90001."), ("meta_resource", "on A does not belong to a VSM"),
                           ("plain", "on A does not belong to a VSM"), ("twice", "different VSMs: 90001 on A, 90002 on B")):
         with pytest.raises(p.AnsibleFilterError, match=message):
             find(name)

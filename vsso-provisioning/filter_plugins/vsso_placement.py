@@ -231,9 +231,9 @@ def find_vsm(name, vsms, ranges=None):
 
 
 def name_vsm(vsm, resource_groups, serials, vsms=None, ranges=None):
-    """Return the checked VSM whose resource group has the name in a request, whichever array uses that name.
+    """Return the checked VSM whose resource group has the name in a request.
 
-    resource_groups and serials hold what each array reports, by array name. The VSM's groups on other arrays may have other names.
+    resource_groups and serials hold what each array reports, by array name. One match is enough.
     """
     found, known = {}, []
     for array, groups in sorted(resource_groups.items()):
