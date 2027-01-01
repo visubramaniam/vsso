@@ -1,0 +1,22 @@
+---
+# The container image that VSSO jobs run in. Holds no addresses and no logins.
+#   ansible-builder build -f aap/execution-environment.yml -t vsso-ee --extra-build-cli-args="--platform linux/amd64"
+version: 3
+images:
+  base_image:
+    name: registry.redhat.io/ansible-automation-platform-25/ee-minimal-rhel9:latest
+options:
+  package_manager_path: /usr/bin/microdnf
+dependencies:
+  galaxy:
+    collections:
+      - name: hitachivantara.vspone_block
+        version: "4.9.2"
+      - name: brocade.fos
+        version: "3.0.0"
+# Hitachi's modules send usage data to Hitachi unless a recorded choice says no. Jobs start from a fresh container, so the
+# choice has to be in the image. To opt out, remove the "#" from the lines below before building.
+# additional_build_steps:
+#   append_final:
+#     - ENV HV_REGISTRATION_FILE_PATH=/opt/vsso/consent
+#     - RUN mkdir -p /opt/vsso/consent && echo '{"site_id":"vsso","consent_history":[],"user_consent_accepted":false}' > /opt/vsso/consent/user_consent.json && chmod -R a+rwX /opt/vsso

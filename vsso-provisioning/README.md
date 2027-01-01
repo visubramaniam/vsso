@@ -6,9 +6,8 @@ Ansible makes every change. VSP 360 is only read.
 The starting cluster is two similar arrays, ARRAY-B85-1 and ARRAY-B85-2, in the same data center. All names, serials and
 addresses in this folder are examples.
 
-**Status:** one host with new volumes has worked from start to finish on a real VSP One Block 85 and real switches. Requests with
-several hosts, and adding hosts to existing volumes, have only been tested against fake arrays and switches. Automation Platform has
-not been tried.
+**Status:** new volumes for one host, and adding more hosts to them, have worked from start to finish on a real VSP One Block 85 and real
+switches, run from a terminal. Automation Platform has only been tested with stand-ins.
 
 ## How it works
 
@@ -109,11 +108,8 @@ VSP 360 can refuse long windows, so history is read in pieces, one at a time. If
 
 ## Automation Platform
 
-Create a project from this repository, a vault credential, and an execution environment with the collections. The `ansible.cfg` at
-the top of the repository lets the jobs find the modules. Keep real inventory values and `vault.yml` out of this repository while it is
-public: put them in a private repository, or enter them in an Automation Platform inventory.
-Then run `aap/setup.yml`. It creates the request form, the plan job, the approval step and the apply job.
-Give requesters access to the workflow only. Anyone who can launch "VSSO apply" directly can skip the approval step.
+[aap/README.md](aap/README.md) sets up the same flow there, with a request form and an approval step. One playbook run from your computer
+creates everything, so your addresses and logins never pass through this repository.
 
 ## Assumptions to confirm
 

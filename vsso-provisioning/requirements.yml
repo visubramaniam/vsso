@@ -4,5 +4,6 @@ collections:
     version: "4.9.2"
   - name: brocade.fos
     version: "3.0.0"
-  # Only needed to run aap/setup.yml. On Red Hat AAP, ansible.controller is the certified equivalent.
+  # Only needed to run aap/setup.yml, from your computer.
   - name: awx.awx
+    version: "24.6.1"

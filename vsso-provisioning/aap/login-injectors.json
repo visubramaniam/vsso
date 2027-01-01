@@ -1,0 +1,14 @@
+{
+  "file": {
+    "template.vsp360_ca": "{{ vsp360_ca | default('') }}",
+    "template.storage_ca": "{{ storage_ca | default('') }}"
+  },
+  "extra_vars": {
+    "vault_vsp360_client_id": "{{ vsp360_client_id }}",
+    "vault_vsp360_client_secret": "{{ vsp360_client_secret }}",
+    "vsso_array_logins": "{{ array_logins }}",
+    "vsso_switch_logins": "{{ switch_logins | default('{}') }}",
+    "vsp360_ca_path": "{{ tower.filename.vsp360_ca if vsp360_ca is defined and vsp360_ca else '' }}",
+    "vsso_storage_ca_cert": "{{ tower.filename.storage_ca if storage_ca is defined and storage_ca else '' }}"
+  }
+}
