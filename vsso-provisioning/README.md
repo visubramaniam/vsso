@@ -39,24 +39,25 @@ Hosts see a VSM as one array with its own model and serial number. A volume insi
 using it, which is what makes the arrays one pool of storage. `vsso_vsm` in `inventory/group_vars/all/vsm.yml` names the VSM volumes go in
 by default, and a request can choose another. `none` places volumes on an array itself, as before, and the plan then points out that no VSM was chosen.
 
-A request can use any VSM by giving its virtual serial number, and the range of virtual LDEV IDs each of its arrays may hand out:
+A request can use any VSM by giving its name, and the range of virtual LDEV IDs each of its arrays may hand out:
 
 ```
-vsso_vsm: "90001"
+vsso_vsm: example-vsm
 vsso_virtual_ldev_ranges: |
   ARRAY-B85-1 0x1000-0x1FFF
   ARRAY-B85-2 0x2000-0x2FFF
 ```
 
-`vsso_vsm` also takes the name of the VSM's resource group, as `raidcom get resource` shows it. The plan looks that name up on the arrays to find
-the serial number. It only has to exist on one of them, because the same VSM can have another name on the next array. If a name stands for
-different VSMs, the plan stops and asks for the serial number. A name in `vsso_vsms` comes first.
+The name is that of the VSM's resource group, exactly as `raidcom get resource` shows it under `RS_GROUP`. It is typically the same on all arrays
+of the VSM, while the resource group ID can differ. The plan looks the name up on the arrays to find the VSM's serial number. If the arrays use
+the name for different VSMs, the plan stops and asks for the serial number.
+
+`vsso_vsm` also takes the virtual serial number, such as `"90001"`, or a name you chose in `vsso_vsms`, which comes first.
 
 The plan reads the VSM's model from the arrays. The VSM must already exist on all of its arrays, and the ranges must not overlap. Use the same
 ranges for a VSM every time.
 
-For VSMs you use often, list them in `vsso_vsms` in `vsm.yml` with a name, serial number, model and ranges. A request then needs only the name or
-the serial number. Ranges in a request replace the ones in `vsm.yml`, array by array.
+For VSMs you use often, list them in `vsso_vsms` in `vsm.yml` with a name, serial number, model and ranges. A request then needs no ranges. Ranges in a request replace the ones in `vsm.yml`, array by array.
 
 New volumes need undefined LDEV IDs in the VSM's resource group, and new hosts need unused host group IDs there on each of their ports.
 Whatever is missing is added to the VSM on the chosen array, and the plan lists those IDs before you approve:

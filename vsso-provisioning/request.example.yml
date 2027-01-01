@@ -10,7 +10,9 @@ vsso_volume_base_name: esx01_ds
 vsso_volume_start_number: 1
 vsso_volume_count: 2
 vsso_volume_capacity_gb: 500
-# vsso_vsm: "90001"  # a VSM's virtual serial number or resource group name, a name from group_vars/all/vsm.yml, or none. Left out, the default there is used
+# The VSM's resource group name, as raidcom get resource shows it. Also takes its virtual serial number, a name from
+# group_vars/all/vsm.yml, or none. Left out, the default there is used.
+# vsso_vsm: example-vsm
 # The virtual LDEV IDs new volumes may get on each array of the VSM. Needed for every array of a VSM that is not
 # in vsm.yml. Otherwise an array left out keeps its range from there.
 # vsso_virtual_ldev_ranges: |
