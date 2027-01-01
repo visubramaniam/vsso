@@ -5,7 +5,6 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import os
-import re
 
 import yaml
 from ansible.errors import AnsibleFilterError
@@ -78,9 +77,6 @@ def controller_problems(inventory, array_logins, switch_logins):
     members = {g["name"]: g["hosts"] for g in inventory["groups"]}
     hosts = {h["name"]: h["variables"] for h in inventory["hosts"]}
     problems += ["%s is still %s" % (k, PLACEHOLDER) for k, v in sorted(inventory["variables"].items()) if _holds(v, PLACEHOLDER)]
-    vsm = str(inventory["variables"].get("vsso_vsm") or "none").strip()
-    if vsm.lower() != "none" and vsm not in (inventory["variables"].get("vsso_vsms") or {}) and not re.match(r"^[0-9]+$", vsm):
-        problems.append("vsso_vsm is %s, which is not in vsso_vsms and is not a serial number" % vsm)
     for group, logins in (("vsso_arrays", array_logins), ("vsso_switches", switch_logins)):
         if not members.get(group) and group == "vsso_arrays":
             problems.append("hosts.yml lists no arrays")

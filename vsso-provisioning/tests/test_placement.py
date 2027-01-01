@@ -566,8 +566,9 @@ def test_vsm_definition_is_checked(change, message):
 def test_vsm_can_be_left_out_or_unknown():
     assert p.find_vsm("", VSMS) is p.find_vsm("None", {}) is p.find_vsm(None, None) is None
     assert p.find_vsm("VSM-1", VSMS)["ranges"] == {"A": [0x1000, 0x1FFF], "B": [0x2000, 0x2FFF]}
-    with pytest.raises(p.AnsibleFilterError, match="no VSM named"):
-        p.find_vsm("VSM-2", VSMS)
+    assert p.find_vsm("VSM-2", VSMS)["serial"] == "", "it may be a resource group on an array"
+    with pytest.raises(p.AnsibleFilterError, match="VSM-2 has no virtual LDEV ranges"):
+        p.find_vsm("VSM-2", {})
 
 
 def test_vsm_by_serial_number():
@@ -587,6 +588,21 @@ def test_vsm_by_serial_number():
     assert good["ok"] and good["vsm"]["model"] == "VSP One B85" and "VSM 90001" in p.plan_text(good)[0]
     assert "B reports VSM 90001 as model 'VSP G1500', not 'VSP One B85'" in why(plan(virtual_model="VSP G1500"))
     assert "B has no VSM with serial 90001" in why(plan(virtual_serial_number="90005"))
+
+
+def test_vsm_by_resource_group_name():
+    def find(name, vsms=None, ranges="A 0x1000-0x1FFF\nB 0x2000-0x2FFF", **more):
+        groups = {"A": [{"name": "meta_resource", "virtual_serial_number": "50001"}, {"name": "90001-VSPOneB85", "virtual_serial_number": "90001"},
+                        {"name": "plain", "virtual_serial_number": None}, {"name": "twice", "virtual_serial_number": "90001"}],
+                  "B": [{"name": "other_name", "virtual_serial_number": 90001}, {"name": "twice", "virtual_serial_number": "90002"}]}
+        return p.name_vsm(p.find_vsm(name, vsms, ranges), groups, {"A": 50001, "B": "50002"}, vsms, ranges)
+    want = p.find_vsm("VSM-1", VSMS)
+    assert find("90001-VSPOneB85") == dict(want, name="90001-VSPOneB85", model="")
+    assert find("other_name", VSMS, None) == dict(want, name="other_name")
+    for name, message in (("nope", "no VSM is named 'nope'.*90001-VSPOneB85 on A .90001."), ("meta_resource", "on A does not belong to a VSM"),
+                          ("plain", "on A does not belong to a VSM"), ("twice", "different VSMs: 90001 on A, 90002 on B")):
+        with pytest.raises(p.AnsibleFilterError, match=message):
+            find(name)
 
 
 def test_vsm_plan_chooses_every_id():

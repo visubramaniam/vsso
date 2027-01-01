@@ -91,15 +91,6 @@ def test_form_takes_any_vsm_and_names_the_known_ones():
     assert question({"vsso_vsm": 90002})["default"] == "90002"
 
 
-def test_unknown_vsm_is_refused():
-    settings = controller_inventory(HOSTS)
-    settings["variables"]["vsso_vsm"] = "VSM-7"
-    assert "vsso_vsm is VSM-7, which is not in vsso_vsms and is not a serial number" in controller_problems(settings, ARRAYS, SWITCHES)
-    for fine in ("VSM-1", 90002, "none", "", None):
-        settings["variables"]["vsso_vsm"] = fine
-        assert not any("vsso_vsm" in p for p in controller_problems(settings, ARRAYS, SWITCHES))
-
-
 def test_image_and_requirements_agree():
     with open(os.path.join(ROOT, "requirements.yml")) as handle:
         wanted = yaml.safe_load(handle)["collections"]
