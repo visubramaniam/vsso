@@ -100,7 +100,8 @@ class Lab(object):
              "playbooks/%s.yml" % playbook, "-e", "@" + request, "-e", "@%s" % variables],
             cwd=ROOT, env=env, capture_output=True, text=True)
         assert not re.search("s3cret|pw-9f3k", done.stdout + done.stderr)
-        done.text = " ".join((done.stdout + done.stderr).split())
+        # Older ansible-core puts quotes around long messages and doubles the quotes inside them.
+        done.text = " ".join((done.stdout + done.stderr).split()).replace("''", "'")
         return done
 
 
@@ -201,7 +202,7 @@ def test_plan_can_arrive_from_the_workflow(planned):
     lab = planned
     plan = lab.plan()
     lab.plan_file.unlink()
-    ok(lab.run("apply", vsso_approved=True, vsso_plan=plan))
+    ok(lab.run("apply", vsso_approved=True, vsso_plan=json.dumps(plan)))
 
 
 def test_wrong_zone_configuration_stops_before_any_change(planned):

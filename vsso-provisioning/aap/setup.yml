@@ -1,7 +1,8 @@
 ---
-# Creates the job templates, the request form and the approval step in Automation Platform.
-# Run once, with CONTROLLER_HOST and CONTROLLER_OAUTH_TOKEN set in the environment.
-# The project, inventory and vault credential named below must exist first. See the README.
+# Creates or updates everything VSSO needs in Automation Platform: project, execution environment, inventory, logins,
+# the request form, the plan and apply jobs, and the approval step between them. It starts none of them.
+# Run it on the computer that holds inventory.local, from the vsso-provisioning folder. See aap/README.md.
+#   ansible-playbook -i inventory.local/hosts.yml aap/setup.yml -e aap_ee_image=PLATFORM/vsso-ee:1 --ask-vault-pass
 - name: Set up VSSO smart provisioning in Automation Platform
   hosts: localhost
   connection: local
@@ -9,29 +10,126 @@
   vars:
     aap_organization: Default
     aap_project: VSSO provisioning
+    aap_project_url: https://github.com/visubramaniam/vsso.git
+    aap_project_branch: main
     aap_inventory: VSSO
-    aap_vault_credential: VSSO vault
-    aap_execution_environment: VSSO  # must hold the collections in requirements.yml
+    aap_logins: VSSO logins  # the name of both the credential and its type
+    aap_execution_environment: VSSO
+    aap_ee_image: ""  # required: the image made from execution-environment.yml, as registry/name:tag
+    aap_ee_registry_credential: ""  # the Container Registry credential to pull it with, if the registry needs one
     aap_approval_timeout_seconds: 14400  # the same 4 hours a plan stays valid
+    settings_file: "{{ ansible_inventory_sources | first }}"
+    settings: "{{ settings_file | vsso_controller_inventory }}"
   tasks:
-    - name: Create the job templates
-      awx.awx.job_template:
+    - name: Check the settings before changing the controller
+      ansible.builtin.assert:
+        that:
+          - aap_ee_image | length > 0
+          - problems | length == 0
+        fail_msg: "Nothing was changed. {{ (problems + ([] if aap_ee_image else ['aap_ee_image is not set'])) | join('; ') }}"
+        quiet: true
+      vars:
+        problems: "{{ settings | vsso_controller_problems(vault_vsso_arrays | default({}), vault_vsso_switches | default({})) }}"
+
+    - name: Create the execution environment
+      ansible.controller.execution_environment:
+        name: "{{ aap_execution_environment }}"
+        organization: "{{ aap_organization }}"
+        image: "{{ aap_ee_image }}"
+        credential: "{{ aap_ee_registry_credential | default(omit, true) }}"
+        pull: missing
+
+    # The project is not updated on launch, so the code changes only when someone syncs it.
+    - name: Create the project and download the playbooks
+      ansible.controller.project:
+        name: "{{ aap_project }}"
+        organization: "{{ aap_organization }}"
+        scm_type: git
+        scm_url: "{{ aap_project_url }}"
+        scm_branch: "{{ aap_project_branch }}"
+        scm_clean: true
+        scm_update_on_launch: false
+        update_project: true
+
+    - name: Create the inventory
+      ansible.controller.inventory:
+        name: "{{ aap_inventory }}"
+        organization: "{{ aap_organization }}"
+        description: Copied from inventory.local by aap/setup.yml. Change it there and run the setup again.
+        variables: "{{ settings.variables }}"
+
+    - name: Create the arrays and switches
+      ansible.controller.host:
         name: "{{ item.name }}"
+        inventory: "{{ aap_inventory }}"
+        variables: "{{ item.variables }}"
+      loop: "{{ settings.hosts }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Group them
+      ansible.controller.group:
+        name: "{{ item.name }}"
+        inventory: "{{ aap_inventory }}"
+        variables: "{{ item.variables }}"
+        hosts: "{{ item.hosts }}"
+      loop: "{{ settings.groups }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # The logins are encrypted in the controller and given to a job only while it runs.
+    - name: Create the login type
+      ansible.controller.credential_type:
+        name: "{{ aap_logins }}"
+        description: VSP 360, array and switch logins for VSSO provisioning
+        kind: cloud
+        inputs:
+          fields:
+            - {id: vsp360_client_id, label: VSP 360 client ID, type: string}
+            - {id: vsp360_client_secret, label: VSP 360 client secret, type: string, secret: true}
+            - {id: array_logins, label: Array logins, type: string, secret: true, multiline: true,
+               help_text: "One per line, such as ARRAY-B85-1: {username: name, password: secret}"}
+            - {id: switch_logins, label: Switch logins, type: string, secret: true, multiline: true,
+               help_text: "One per line, such as SWITCH-A1: {username: name, password: secret}"}
+            - {id: vsp360_ca, label: CA certificate for VSP 360, type: string, multiline: true}
+            - {id: storage_ca, label: CA certificate for the arrays, type: string, multiline: true}
+          required: [vsp360_client_id, vsp360_client_secret, array_logins]
+        injectors: "{{ lookup('ansible.builtin.file', 'login-injectors.json') | from_json }}"
+
+    - name: Store the logins
+      ansible.controller.credential:
+        name: "{{ aap_logins }}"
+        organization: "{{ aap_organization }}"
+        credential_type: "{{ aap_logins }}"
+        inputs:
+          vsp360_client_id: "{{ vault_vsp360_client_id }}"
+          vsp360_client_secret: "{{ vault_vsp360_client_secret }}"
+          array_logins: "{{ vault_vsso_arrays | to_nice_yaml }}"
+          switch_logins: "{{ vault_vsso_switches | default({}) | to_nice_yaml }}"
+          vsp360_ca: "{{ lookup('ansible.builtin.file', vsp360_ca_path) if vsp360_ca_path | default('') else '' }}"
+          storage_ca: "{{ lookup('ansible.builtin.file', vsso_storage_ca_cert) if vsso_storage_ca_cert | default('') else '' }}"
+      no_log: true
+
+    - name: Create the job templates
+      ansible.controller.job_template:
+        name: "{{ item.name }}"
+        description: "{{ item.description }}"
         organization: "{{ aap_organization }}"
         project: "{{ aap_project }}"
         inventory: "{{ aap_inventory }}"
         execution_environment: "{{ aap_execution_environment }}"
-        credentials: ["{{ aap_vault_credential }}"]
-        playbook: "{{ item.playbook }}"
-        ask_variables_on_launch: true
+        credentials: ["{{ aap_logins }}"]
+        playbook: "vsso-provisioning/playbooks/{{ item.playbook }}"
+        ask_variables_on_launch: true  # the workflow passes the form and the plan this way
+        allow_simultaneous: false
       loop:
-        - {name: VSSO plan, playbook: vsso-provisioning/playbooks/plan.yml}
-        - {name: VSSO apply, playbook: vsso-provisioning/playbooks/apply.yml}
+        - {name: VSSO plan, playbook: plan.yml, description: Chooses an array and ports. Changes nothing}
+        - {name: VSSO apply, playbook: apply.yml, description: Carries out an approved plan. Start it only through the workflow}
       loop_control:
         label: "{{ item.name }}"
 
     - name: Create the workflow
-      awx.awx.workflow_job_template:
+      ansible.controller.workflow_job_template:
         name: VSSO smart provisioning
         description: Plan, approve, then zone, create and attach volumes
         organization: "{{ aap_organization }}"
@@ -39,7 +137,7 @@
         ask_variables_on_launch: false  # requesters can only fill in the form
         allow_simultaneous: false  # two plans at once could choose the same free space
         survey_enabled: true
-        survey_spec: "{{ lookup('ansible.builtin.file', 'survey.json') | from_json }}"
+        survey_spec: "{{ lookup('ansible.builtin.file', 'survey.json') | from_json | vsso_controller_form(settings.variables) }}"
         workflow_nodes:
           - identifier: plan
             unified_job_template:

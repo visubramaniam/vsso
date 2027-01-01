@@ -7,7 +7,8 @@ Ansible automation for a cluster of loosely coupled Hitachi VSP One Block arrays
 | [vsso-provisioning](vsso-provisioning/README.md) | Chooses an array, pool and ports for new volumes, shows the plan, and carries it out after approval | Yes, arrays and switches, after approval |
 | [vsso-bottleneck-check](vsso-bottleneck-check/README.md) | Finds volumes that are slow now and were slow over the last 24 hours | No, it only reads VSP 360 |
 
-**Status:** tested against stand-ins only. Neither has been run on a real array, switch or Automation Platform.
+**Status:** provisioning has worked on a real array and real switches, run from a terminal. The bottleneck check has been tested against
+stand-ins only. Neither has run in Automation Platform yet.
 
 ## Your own values
 

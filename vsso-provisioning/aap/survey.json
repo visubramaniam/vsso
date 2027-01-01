@@ -3,19 +3,19 @@
   "description": "",
   "spec": [
     {
-      "question_name": "Host name",
-      "question_description": "Letters, digits, - and _",
+      "question_name": "Hosts, WWNs and fabrics",
+      "question_description": "One host per line: its name, then each WWN followed by its fabric. Example: esx-01 10:00:00:00:00:00:00:01 Fabric-A 10:00:00:00:00:00:00:02 Fabric-B",
       "required": true,
-      "type": "text",
-      "variable": "vsso_host_name",
+      "type": "textarea",
+      "variable": "vsso_hosts",
       "min": 0,
-      "max": 32,
+      "max": 16384,
       "default": "",
       "choices": ""
     },
     {
       "question_name": "Host operating system",
-      "question_description": "",
+      "question_description": "One type for all hosts in the request",
       "required": true,
       "type": "multiplechoice",
       "variable": "vsso_host_os",
@@ -32,19 +32,22 @@
       ]
     },
     {
-      "question_name": "Host WWNs and fabrics",
-      "question_description": "One per line, for example: 10:00:00:00:00:00:00:01 Fabric-A",
+      "question_name": "Volumes already exist",
+      "question_description": "Yes gives these hosts existing volumes, found by name, and creates none",
       "required": true,
-      "type": "textarea",
-      "variable": "vsso_host_hbas",
+      "type": "multiplechoice",
+      "variable": "vsso_use_existing_volumes",
       "min": 0,
-      "max": 4096,
-      "default": "",
-      "choices": ""
+      "max": 1024,
+      "default": "No",
+      "choices": [
+        "No",
+        "Yes"
+      ]
     },
     {
       "question_name": "Volume name",
-      "question_description": "A three digit number is added to it",
+      "question_description": "A three digit number is added to it. Every host gets every volume",
       "required": true,
       "type": "text",
       "variable": "vsso_volume_base_name",
@@ -77,8 +80,8 @@
     },
     {
       "question_name": "Size of each volume (GB)",
-      "question_description": "",
-      "required": true,
+      "question_description": "Ignored when the volumes already exist",
+      "required": false,
       "type": "integer",
       "variable": "vsso_volume_capacity_gb",
       "min": 1,
