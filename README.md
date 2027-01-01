@@ -8,7 +8,7 @@ Ansible automation for a cluster of loosely coupled Hitachi VSP One Block arrays
 | [vsso-bottleneck-check](vsso-bottleneck-check/README.md) | Finds volumes that are slow now and were slow over the last 24 hours | No, it only reads VSP 360 |
 
 **Status:** provisioning has worked on a real array and real switches, run from a terminal. The bottleneck check has been tested against
-stand-ins only. Neither has run in Automation Platform yet.
+stand-ins only. In Automation Platform, provisioning has run up to the plan.
 
 ## Your own values
 

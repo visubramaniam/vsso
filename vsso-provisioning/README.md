@@ -7,7 +7,7 @@ The starting cluster is two similar arrays, ARRAY-B85-1 and ARRAY-B85-2, in the 
 addresses in this folder are examples.
 
 **Status:** new volumes for one host, and adding more hosts to them, have worked from start to finish on a real VSP One Block 85 and real
-switches, run from a terminal. Automation Platform has only been tested with stand-ins.
+switches, run from a terminal. In Automation Platform, planning has worked there too.
 
 ## How it works
 

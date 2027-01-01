@@ -17,6 +17,8 @@
     aap_execution_environment: VSSO
     aap_ee_image: ""  # required: the image made from execution-environment.yml, as registry/name:tag
     aap_ee_registry_credential: ""  # the Container Registry credential to pull it with, if the registry needs one
+    aap_request_login: VSSO portal login
+    aap_hidden_label: portal-hidden  # the automation portal can be told to leave out job templates with this label
     aap_approval_timeout_seconds: 14400  # the same 4 hours a plan stays valid
     settings_file: "{{ ansible_inventory_sources | first }}"
     settings: "{{ settings_file | vsso_controller_inventory }}"
@@ -110,6 +112,11 @@
           storage_ca: "{{ lookup('ansible.builtin.file', vsso_storage_ca_cert) if vsso_storage_ca_cert | default('') else '' }}"
       no_log: true
 
+    - name: Create the label that keeps job templates out of the portal
+      ansible.controller.label:
+        name: "{{ aap_hidden_label }}"
+        organization: "{{ aap_organization }}"
+
     - name: Create the job templates
       ansible.controller.job_template:
         name: "{{ item.name }}"
@@ -120,6 +127,7 @@
         execution_environment: "{{ aap_execution_environment }}"
         credentials: ["{{ aap_logins }}"]
         playbook: "vsso-provisioning/playbooks/{{ item.playbook }}"
+        labels: ["{{ aap_hidden_label }}"]
         ask_variables_on_launch: true  # the workflow passes the form and the plan this way
         allow_simultaneous: false
       loop:
@@ -161,3 +169,37 @@
               organization: {name: "{{ aap_organization }}"}
             extra_data:
               vsso_approved: true
+
+    # Only when vault.yml has a login for the portal. See "Automation portal" in README.md.
+    - name: Put the form in the automation portal
+      when: vault_vsso_portal_user is defined
+      block:
+        - name: Store the login that starts the workflow
+          ansible.controller.credential:
+            name: "{{ aap_request_login }}"
+            organization: "{{ aap_organization }}"
+            credential_type: Red Hat Ansible Automation Platform
+            inputs:
+              host: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') }}"
+              username: "{{ vault_vsso_portal_user.username }}"
+              password: "{{ vault_vsso_portal_user.password }}"
+              verify_ssl: "{{ lookup('ansible.builtin.env', 'CONTROLLER_VERIFY_SSL') | default('true', true) | bool }}"
+          no_log: true
+
+        - name: Create the request job template
+          ansible.controller.job_template:
+            name: VSSO storage request
+            description: Ask for new storage volumes, or add hosts to existing ones. Someone approves the plan before anything changes
+            organization: "{{ aap_organization }}"
+            project: "{{ aap_project }}"
+            inventory: "{{ aap_inventory }}"
+            execution_environment: "{{ aap_execution_environment }}"
+            credentials: ["{{ aap_request_login }}"]
+            playbook: vsso-provisioning/playbooks/request.yml
+            ask_variables_on_launch: false  # requesters can only fill in the form
+            allow_simultaneous: true
+            extra_vars:
+              vsso_workflow: VSSO smart provisioning
+              vsso_workflow_organization: "{{ aap_organization }}"
+            survey_enabled: true
+            survey_spec: "{{ lookup('ansible.builtin.file', 'survey.json') | from_json | vsso_controller_form(settings.variables, ['vsso_requested_by']) }}"

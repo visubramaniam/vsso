@@ -3,9 +3,8 @@
 One form, one plan, one approval. A requester fills in the form, the plan job reads the arrays and VSP 360 and shows its choice,
 an approver reads it, and only then does the apply job change anything.
 
-Written for Ansible Automation Platform 2.7. **Status:** the setup has been run against the API of AWX 24.6.1, the open source
-version of the controller, and the jobs on ansible-core 2.20 against stand-in arrays and switches. The image has not been built, and nothing
-has run on a real controller yet.
+Written for Ansible Automation Platform 2.7. **Status:** the setup and the plan have worked on a real 2.7 controller. Apply has worked from a terminal and against stand-ins, but not yet
+on that controller. The portal form has been tested against the API of AWX 24.6.1, the open source version of the controller.
 
 | File | Purpose |
 |---|---|
@@ -13,6 +12,7 @@ has run on a real controller yet.
 | `setup.yml` | Creates or updates everything in the controller. Safe to run again |
 | `survey.json` | The request form |
 | `login-injectors.json` | How a job receives the logins |
+| `../playbooks/request.yml` | Starts the workflow for the automation portal |
 
 ## Where your values go
 
@@ -40,8 +40,8 @@ ansible-builder build --container-runtime podman -f aap/execution-environment.ym
   -t PLATFORM/vsso-ee:1 --extra-build-cli-args="--platform linux/amd64"
 ```
 
-`PLATFORM` is the address you open Automation Platform at, without `https://`. In 2.7, images and API calls both go through it. Keep the platform option on a Mac with Apple silicon, or the image will not start on
-an Intel or AMD controller. Use `docker` in place of `podman` if that is what you have.
+`PLATFORM` is the address you open Automation Platform at, without `https://`. In 2.7, images and API calls both go through it. Keep the
+platform option on a Mac with Apple silicon, or the image will not start on an Intel or AMD controller. Use `docker` in place of `podman` if that is what you have.
 
 ### 2. Push it to your hub
 
@@ -90,11 +90,32 @@ own, so merged changes reach your jobs only after a sync.
 
 | Who | Access |
 |---|---|
-| Requesters | Execute on the workflow **VSSO smart provisioning** |
+| Requesters | Execute on the workflow **VSSO smart provisioning**, or on **VSSO storage request** for the [automation portal](#automation-portal) |
 | Approvers | Approve on that workflow, and View on the job template **VSSO plan**, or they cannot read the plan |
 | Everyone else | Nothing on **VSSO apply**. Anyone who can start it directly can skip the approval |
 
 Administrators of the organization can do all of this already.
+
+## Automation portal
+
+The portal shows job templates but not workflows. The job template **VSSO storage request** has the same form, and starts the workflow with
+the answers. The plan and the approval then work as before. Someone who requests through the portal needs no access to the workflow itself.
+
+1. In Automation Platform, create a normal user, such as `vsso-portal`, with no administrator role. Give it Execute on the workflow
+   **VSSO smart provisioning** and nothing else. The request job signs in as this user, so the most its password can do is start a request.
+2. Add it to your vault with `ansible-vault edit inventory.local/group_vars/all/vault.yml`:
+   `vault_vsso_portal_user: {username: vsso-portal, password: "..."}`
+3. Run the setup again, as in step 3 above. The image stays the same.
+4. Give requesters Execute on the job template **VSSO storage request**. People only see tiles for job templates they have access to.
+5. To hide the plan and apply tiles from administrators and approvers too, edit `app-config.production.yaml` on the portal. Under `catalog`,
+   `providers`, `rhaap`, your environment, `sync`, find the `jobTemplates` section that is already there, and add this line inside it:
+   `excludeLabels: [portal-hidden]`. If `excludeLabels` is there already, add the label to its list, because a second copy of a key stops the
+   portal. Restart the portal. The tiles go at its next sync.
+
+The portal run ends as soon as the workflow has started, and shows its number and address. It does not wait for the plan, so a plan that
+finds no placement shows only in Automation Platform. Mistakes in the form, such as a bad WWN, show in the portal at once.
+
+The workflow is listed as started by `vsso-portal`. The plan job's "Show who asked" step names the person who filled in the form.
 
 ## First run
 

@@ -132,6 +132,17 @@
       "max": 90,
       "default": 14,
       "choices": ""
+    },
+    {
+      "question_name": "Requested by",
+      "question_description": "Leave empty. The automation portal fills this in",
+      "required": false,
+      "type": "text",
+      "variable": "vsso_requested_by",
+      "min": 0,
+      "max": 150,
+      "default": "",
+      "choices": ""
     }
   ]
 }
