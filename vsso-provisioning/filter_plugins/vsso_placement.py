@@ -183,6 +183,7 @@ def _range_lines(ranges):
 def find_vsm(name, vsms, ranges=None):
     """Return the checked definition of the VSM a request names, or None when it names none.
 
+    name is a VSM in vsms, or the virtual serial number of any VSM. One that is not in vsms gets its model from the arrays.
     ranges comes with the request. It replaces the range in the definition for each array it lists.
     """
     given = _range_lines(ranges)
@@ -191,12 +192,21 @@ def find_vsm(name, vsms, ranges=None):
         if given:
             raise AnsibleFilterError("vsso_virtual_ldev_ranges is set, but the request names no VSM")
         return None
-    if name not in vsms:
-        raise AnsibleFilterError("vsso_vsms has no VSM named '%s'. It has: %s" % (name, ", ".join(sorted(vsms)) or "none"))
+    if name not in vsms and re.match(r"^[0-9]+$", name):
+        known = sorted(n for n, v in vsms.items() if str((v or {}).get("virtual_serial") or "").strip() == name)
+        if len(known) > 1:
+            raise AnsibleFilterError("%s in vsso_vsms all have serial number %s. Name the one to use" % (", ".join(known), name))
+        serial, name = name, known[0] if known else "VSM " + name
+        if not known:
+            vsms = {name: {"virtual_serial": serial}}
+    elif name not in vsms:
+        raise AnsibleFilterError("vsso_vsms has no VSM named '%s'. It has: %s. Any other VSM can be given by its virtual serial number"
+                                 % (name, ", ".join(sorted(vsms)) or "none"))
     spec, problems, ranges = dict(vsms[name] or {}), [], {}
     spec["virtual_ldev_ranges"] = dict(spec.get("virtual_ldev_ranges") or {}, **given)
     problems += ["%s is not a setting" % k for k in sorted(set(spec) - set(VSM_KEYS))]
-    problems += ["%s is missing" % k for k in VSM_KEYS[:2] if not spec.get(k)]
+    if not spec.get("virtual_serial"):
+        problems.append("virtual_serial is missing")
     if not spec["virtual_ldev_ranges"]:
         problems.append("it has no virtual LDEV ranges. Give them with the request in vsso_virtual_ldev_ranges, or in vsso_vsms")
     serial = str(spec.get("virtual_serial") or "").strip()
@@ -214,8 +224,8 @@ def find_vsm(name, vsms, ranges=None):
                      for other, (low, high) in sorted(ranges.items()) if first <= high and low <= last]
         ranges[array] = [first, last]
     if problems:
-        raise AnsibleFilterError("VSM %s is not valid: %s" % (name, "; ".join(problems)))
-    return {"name": name, "model": str(spec["virtual_model"]).strip(), "serial": serial, "ranges": ranges}
+        raise AnsibleFilterError("%s is not valid: %s" % (name, "; ".join(problems)))
+    return {"name": name, "model": str(spec.get("virtual_model") or "").strip(), "serial": serial, "ranges": ranges}
 
 
 def _vsm_groups(vsm, resource_groups):
@@ -322,6 +332,12 @@ def _virtual_ids_in_use(arrays):
 
 def _same_model(one, other):
     return re.sub(r"[^a-z0-9]", "", str(one).lower()) == re.sub(r"[^a-z0-9]", "", str(other).lower())
+
+
+def _with_model(vsm, arrays):
+    """Fill in the model of a VSM from the first array that reports one, when the request gave only its serial number."""
+    models = [g["model"] for n in sorted(arrays) for g in arrays[n]["vsm"]["groups"] if g["serial"] == vsm["serial"] and g["model"]]
+    return vsm if vsm["model"] or not models else dict(vsm, model=str(models[0]))
 
 
 def _vsm_problems(vsm, arrays):
@@ -1077,6 +1093,7 @@ def build_plan(request, arrays, metrics, policy, unread=None, now=None):
     whose = "host's" if len(hosts) == 1 else "hosts'"
     vsm, views, vsm_problems = request.get("vsm"), {}, []
     if vsm:
+        vsm = _with_model(vsm, arrays)
         vsm_problems = _vsm_problems(vsm, arrays)
         views = {} if vsm_problems else {n: _vsm_view(vsm, arrays[n], hosts) for n in vsm["ranges"]}
         virtual_ids = {} if vsm_problems else _virtual_ids_in_use({n: arrays[n] for n in vsm["ranges"]})

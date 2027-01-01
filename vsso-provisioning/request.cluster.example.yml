@@ -13,8 +13,9 @@ vsso_volume_count: 2
 # true gives the hosts volumes that already exist, found by name, and creates none. The size is then not needed.
 vsso_use_existing_volumes: false
 vsso_volume_capacity_gb: 500
-# vsso_vsm: VSM-1  # a VSM from group_vars/all/vsm.yml, or none. Left out, the default set there is used
-# The virtual LDEV IDs new volumes may get on each array of the VSM. An array left out keeps its range from vsm.yml.
+# vsso_vsm: "90001"  # a VSM's virtual serial number, a name from group_vars/all/vsm.yml, or none. Left out, the default set there is used
+# The virtual LDEV IDs new volumes may get on each array of the VSM. Needed for every array of a VSM that is not
+# in vsm.yml. Otherwise an array left out keeps its range from there.
 # vsso_virtual_ldev_ranges: |
 #   ARRAY-B85-1 0x1000-0x1FFF
 #   ARRAY-B85-2 0x2000-0x2FFF

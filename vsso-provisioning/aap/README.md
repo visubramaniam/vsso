@@ -126,7 +126,7 @@ The plan should then list those volumes and hosts with nothing left to add. You 
 
 - The workflow carries the plan from the plan job to the apply job. Apply checks that it is unchanged and less than 4 hours old.
 - One request runs at a time. A second one waits until the first is approved, denied or timed out after 4 hours.
-- The form offers the VSMs in `vsm.yml`, and `none`. After you add or change one there, run the setup again.
-  **Virtual LDEV ranges** can stay empty when `vsm.yml` has them.
+- **VSM** on the form takes a virtual serial number, a name from `vsm.yml`, or `none`. A VSM that is not in `vsm.yml` also needs
+  **Virtual LDEV ranges**, one line for each of its arrays. After you add or change a VSM in `vsm.yml`, run the setup again.
 - The limits on the form start from the values in `inventory.local` and override them for that request.
 - If apply stops partway, fix the cause and relaunch that **VSSO apply** job within the 4 hours. It has the same plan and finishes only what is missing.

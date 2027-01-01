@@ -37,16 +37,22 @@ as they are. Pool limits are shown but do not stop the plan, because no space is
 
 Hosts see a VSM as one array with its own model and serial number. A volume inside it can move to another array of the VSM while hosts keep
 using it, which is what makes the arrays one pool of storage. `vsso_vsm` in `inventory/group_vars/all/vsm.yml` names the VSM volumes go in
-by default, and a request can name another. `none` places volumes on an array itself, as before, and the plan then points out that no VSM was chosen.
+by default, and a request can choose another. `none` places volumes on an array itself, as before, and the plan then points out that no VSM was chosen.
 
-`vsso_vsms` describes each VSM: its model, its serial number, and the range of virtual LDEV IDs each array may hand out. The VSM must already
-exist on all of its arrays. The ranges must not overlap. A request can give them itself, and they can then be left out of `vsso_vsms`:
+A request can use any VSM by giving its virtual serial number, and the range of virtual LDEV IDs each of its arrays may hand out:
 
 ```
+vsso_vsm: "90001"
 vsso_virtual_ldev_ranges: |
   ARRAY-B85-1 0x1000-0x1FFF
   ARRAY-B85-2 0x2000-0x2FFF
 ```
+
+The plan reads the VSM's model from the arrays. The VSM must already exist on all of its arrays, and the ranges must not overlap. Use the same
+ranges for a VSM every time.
+
+For VSMs you use often, list them in `vsso_vsms` in `vsm.yml` with a name, serial number, model and ranges. A request then needs only the name or
+the serial number. Ranges in a request replace the ones in `vsm.yml`, array by array.
 
 New volumes need undefined LDEV IDs in the VSM's resource group, and new hosts need unused host group IDs there on each of their ports.
 Whatever is missing is added to the VSM on the chosen array, and the plan lists those IDs before you approve:
@@ -57,7 +63,7 @@ Whatever is missing is added to the VSM on the chosen array, and the plan lists 
 
 | Step | Rule in a VSM |
 |---|---|
-| VSM | Each array listed must report the serial number and model, and no other array in the cluster may hold the VSM. All of its arrays must be readable |
+| VSM | Each array with a range must report the serial number, all with the same model, and no other array in the cluster may hold the VSM. All of its arrays must be readable |
 | Array and pool | The same rules as below, among the arrays of the VSM. Only the host's volumes inside the VSM count for keeping them together |
 | LDEV ID | The lowest undefined one in the VSM, leaving out IDs that are set aside for global-active device. If there are too few, the lowest unused ones in the array's range |
 | Virtual LDEV ID | The LDEV ID itself if it is in the array's range and unused, otherwise the lowest unused one in the range. Every array is checked, because a moved volume keeps its ID |
@@ -130,7 +136,7 @@ site then comes first. Neither is set today.
 4. Copy `group_vars/all/vault.yml.example` to `vault.yml` beside it, fill it in, and encrypt it with `ansible-vault`. Use a read-only VSP 360 account.
 5. Hitachi's modules send usage data to Hitachi by default. To opt out, run the collection's `accept_user_consent.yml`
    playbook with its argument set to No.
-6. In `group_vars/all/vsm.yml`, describe your VSMs, or set `vsso_vsm: none`.
+6. In `group_vars/all/vsm.yml`, set the default VSM and describe the VSMs you use often. For no default, set `vsso_vsm: none` and empty `vsso_vsms`.
 7. Review the limits in `group_vars/all/policy.yml`. These are starting values:
 
 | Setting | Value |

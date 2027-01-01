@@ -554,7 +554,7 @@ def why(plan):
 
 
 @pytest.mark.parametrize("change, message", [
-    ({"virtual_model": ""}, "virtual_model is missing"), ({"virtual_serial": "9x"}, "not a number"), ({"color": 1}, "color is not a setting"),
+    ({"virtual_serial": ""}, "virtual_serial is missing"), ({"virtual_serial": "9x"}, "not a number"), ({"color": 1}, "color is not a setting"),
     ({"virtual_ldev_ranges": {"A": "0x1000"}}, "not two LDEV IDs"), ({"virtual_ldev_ranges": {"A": "0x2000-0x1000"}}, "must rise"),
     ({"virtual_ldev_ranges": {"A": "0x1000-0xFFFF"}}, "stay within"),
     ({"virtual_ldev_ranges": {"A": "0x1000-0x1FFF", "B": "0x1F00-0x2FFF"}}, "the ranges of A and B overlap")])
@@ -568,6 +568,25 @@ def test_vsm_can_be_left_out_or_unknown():
     assert p.find_vsm("VSM-1", VSMS)["ranges"] == {"A": [0x1000, 0x1FFF], "B": [0x2000, 0x2FFF]}
     with pytest.raises(p.AnsibleFilterError, match="no VSM named"):
         p.find_vsm("VSM-2", VSMS)
+
+
+def test_vsm_by_serial_number():
+    ranges = "A 0x1000-0x1FFF\nB 0x2000-0x2FFF"
+    assert p.find_vsm(90001, VSMS) == p.find_vsm("VSM-1", VSMS)
+    vsm = p.find_vsm(90001, None, ranges)
+    assert vsm == dict(p.find_vsm("VSM-1", VSMS), name="VSM 90001", model="")
+    with pytest.raises(p.AnsibleFilterError, match="VSM 90002 is not valid: it has no virtual LDEV ranges"):
+        p.find_vsm("90002", VSMS)
+    with pytest.raises(p.AnsibleFilterError, match="VSM-1, VSM-2 in vsso_vsms all have serial number 90001"):
+        p.find_vsm("90001", dict(VSMS, **{"VSM-2": VSMS["VSM-1"]}))
+
+    def plan(**second):
+        arrays = {"A": in_vsm(array("1", used_tb=1), 0x1000), "B": in_vsm(array("2"), 0x2000, **second)}
+        return p.build_plan(dict(request(), vsm=vsm), arrays, {"1": load(), "2": load()}, dict(POLICY, paths_per_hba=1), now=NOW)
+    good = plan()
+    assert good["ok"] and good["vsm"]["model"] == "VSP One B85" and "VSM 90001" in p.plan_text(good)[0]
+    assert "B reports VSM 90001 as model 'VSP G1500', not 'VSP One B85'" in why(plan(virtual_model="VSP G1500"))
+    assert "B has no VSM with serial 90001" in why(plan(virtual_serial_number="90005"))
 
 
 def test_vsm_plan_chooses_every_id():

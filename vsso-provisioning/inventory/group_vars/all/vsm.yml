@@ -1,10 +1,12 @@
 ---
 # Virtual storage machines (VSMs). Hosts see a VSM as one array with its own model and serial number, so a volume can move between
-# its arrays while hosts keep using it. Volumes are placed in the VSM named here unless a request names another one.
+# its arrays while hosts keep using it. Volumes are placed in the VSM named here unless a request names another one, by a name from
+# vsso_vsms or by any virtual serial number.
 # "none" places them on an array itself.
 vsso_vsm: VSM-1
 
-# Each VSM must already exist on all its arrays. vsso_vsms describes it and never creates or changes it.
+# VSMs that requests can name without giving their details. A VSM that is not listed can still be used: the request then gives its serial
+# number and ranges. Each VSM must already exist on all its arrays. vsso_vsms describes it and never creates it.
 # virtual_ldev_ranges lists every array of the VSM with the virtual LDEV IDs that new volumes there may get. The ranges must not overlap,
 # because a volume keeps its virtual LDEV ID when it moves to another array of the VSM. Write IDs as 0x1000, 10:00 or 4096, up to 0xFEFF.
 # A request can give its own ranges in vsso_virtual_ldev_ranges. They can then be left out here.
