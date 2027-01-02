@@ -82,7 +82,8 @@ Apply checks every ID again, and then once more while it holds a lock on the arr
 which can be several minutes. `vsso_vsm_lock: false` turns the lock off.
 
 Apply reads the whole VSM twice, because that is slow: before it changes anything, and under the lock. Just before it adds IDs to the VSM, and at
-the end, it reads only the resource groups, the LDEVs in the plan and the host groups on the planned ports.
+the end, it reads only the resource groups, the LDEVs in the plan and the host groups on the planned ports. The pool takes about a minute to
+read, so it is checked twice: before zoning, and under the lock. New host groups get their volumes as they are created.
 
 ### First VSM run
 

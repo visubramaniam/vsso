@@ -62,6 +62,8 @@ def run(module, name):
     if name == "hv_storagesystem_facts":
         facts(storage_system={"serial_number": array["serial"], "model": array["model"]})
     if name == "hv_storagepool_facts":
+        with open(path + ".reads", "a") as f:
+            f.write(json.dumps([conn["address"], name, "all"]) + "\n")
         facts(storage_pool=[p for p in array["pools"] if spec.get("pool_id") in (None, p["pool_id"])])
     if name == "hv_storage_port_facts":
         facts(port_data=array["ports"])
@@ -94,6 +96,7 @@ def run(module, name):
         if name == "hv_resource_group_facts" and other and [other["address"], other["read"]] == [conn["address"], count]:
             array["ldevs"].update(other.get("ldevs") or {})
             array["host_groups"] += other.get("host_groups") or []
+            array["pools"][0].update(other.get("pool") or {})
             with open(path, "w") as f:
                 json.dump(state, f)
     if name == "hv_resource_group_facts":
