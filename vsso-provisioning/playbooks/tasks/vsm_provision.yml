@@ -72,7 +72,8 @@
       vars:
         saving: {compression: compression, deduplication_and_compression: compression_deduplication}
 
-    - name: Create host groups
+    # A new host group gets its volumes in the same step, because every call to the array has a fixed cost.
+    - name: Create host groups with their volumes
       hitachivantara.vspone_block.vsp.hv_hg:
         connection_info: "{{ vsm_connection }}"
         state: present
@@ -83,6 +84,7 @@
           host_mode: "{{ plan.vsm.host_mode }}"
           host_mode_options: "{{ plan.vsm.host_mode_options | default(omit, true) }}"
           wwns: "{{ item.wwns | vsso_wwn_specs }}"
+          lun_paths: "{{ item.luns }}"
       loop: "{{ vsso_work.groups | selectattr('create') | list }}"
       loop_control:
         label: "{{ item.name }} on {{ item.port_id }}"
@@ -102,8 +104,8 @@
         label: "{{ item.name }} on {{ item.port_id }}"
       register: step_wwns
 
-    # Every host gets a volume at the LUN ID in the plan.
-    - name: Attach the volumes to each host group
+    # Also finishes a host group that an earlier run created without all its volumes.
+    - name: Attach the volumes to host groups that were already there
       hitachivantara.vspone_block.vsp.hv_hg:
         connection_info: "{{ vsm_connection }}"
         state: present
@@ -112,7 +114,7 @@
           port_id: "{{ item.port_id }}"
           name: "{{ item.name }}"
           lun_paths: "{{ item.luns }}"
-      loop: "{{ vsso_work.groups | selectattr('luns') | list }}"
+      loop: "{{ vsso_work.groups | rejectattr('create') | selectattr('luns') | list }}"
       loop_control:
         label: "{{ item.name }} on {{ item.port_id }}"
       register: step_luns

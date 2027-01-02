@@ -1,5 +1,6 @@
 # Compares the VSM with the plan. vsso_work then says what stops the plan and what is left to do. Takes vsm_connection
 # and vsm_read: full reads every LDEV of the VSM, planned only the LDEVs in the plan, and last uses the last read as it is.
+# The pool takes about a minute to read. It is left out with planned, which is never the last check before volumes are created.
 - name: Read the VSM on the chosen array
   ansible.builtin.include_tasks: vsm_read.yml
   when: vsm_read == 'full'
@@ -24,6 +25,7 @@
     connection_info: "{{ vsm_connection | default(vsso_connection) }}"
     spec:
       pool_id: "{{ plan.pool.pool_id }}"
+  when: vsm_read != 'planned'
   register: vsm_pools
 
 - name: Work out what is left to do
@@ -32,4 +34,6 @@
   vars:
     members: "{{ plan.vsm.ranges.keys() | list }}"
     arrays: "{{ dict(members | zip(members | map('extract', hostvars, 'vsso_vsm_array'))) }}"
-    pool: "{{ [vsm_pools.ansible_facts.storage_pool] | flatten | selectattr('pool_id', 'equalto', plan.pool.pool_id) | first }}"
+    pool: >-
+      {{ {} if vsm_read == 'planned' else
+         [vsm_pools.ansible_facts.storage_pool] | flatten | selectattr('pool_id', 'equalto', plan.pool.pool_id) | first }}

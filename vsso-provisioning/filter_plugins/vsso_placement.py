@@ -574,7 +574,8 @@ def locked_connection(connection, lock):
 def vsm_work(plan, arrays, host_groups, pool=None, limits=None):
     """Compare the arrays of a VSM with a plan. Returns what stops it, what is left to do, and what each host group has.
 
-    arrays maps each array of the VSM to {"serial", "vsm"}. host_groups are those on the planned ports. Apply calls this before it
+    arrays maps each array of the VSM to {"serial", "vsm"}. host_groups are those on the planned ports. Without a pool, the pool is not
+    checked. Apply calls this before it
     changes anything, again under the lock, and once more at the end, when nothing may be left.
     """
     target, vsm = plan["array"]["name"], plan["vsm"]
@@ -662,7 +663,7 @@ def vsm_work(plan, arrays, host_groups, pool=None, limits=None):
                        "luns": [{"ldev": v["id"], "lun": v["lun"]} for v in plan["volumes"] if v["id"] not in luns]})
 
     new_mib = sum(v["capacity_mib"] for v in volumes if v["create"])
-    if pool is not None and not problems:
+    if pool and not problems:
         total, room = pool.get("total_pool_capacity_mb") or 0, pool.get("available_volume_capacity_mb") or 0
         if str(pool.get("pool_status")).upper() not in ("NORMAL", "POLN"):
             problems.append("pool status is %s" % pool.get("pool_status"))

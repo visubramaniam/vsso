@@ -78,10 +78,10 @@ class Lab(object):
     def write(self, state):
         self.state_file.write_text(json.dumps(state))
 
-    def ldev_reads(self, address):
-        """Whether each LDEV read of the last run on one array covered all of the VSM or only the planned LDEVs."""
+    def reads(self, address, module="hv_ldev_facts"):
+        """What each read by one module covered on one array in the last run: all, or only the planned LDEVs."""
         reads = [json.loads(line) for line in open(str(self.state_file) + ".reads")]
-        return [what for where, name, what in reads if (where, name) == (address, "hv_ldev_facts")]
+        return [what for where, name, what in reads if (where, name) == (address, module)]
 
     def change(self, function):
         state = self.read()
@@ -497,8 +497,11 @@ def test_vsm_gets_volumes_and_host_groups(vsm_planned, saved_vsm_plan):
     assert all(g["lun_paths"] == [{"ldev_id": 0x2001, "lun": 0}, {"ldev_id": 0x2002, "lun": 1}] for g in groups)
     assert all(g["host_mode"] == "VMWARE_EXTENSION" and g["options"] == [54, 63, 68, 110] for g in groups)
     # The whole VSM is read at the start and under the lock, and otherwise only the planned LDEVs.
-    assert lab.ldev_reads("a1") == ["all"]
-    assert lab.ldev_reads("a2") == ["all", "all", "planned"]
+    assert lab.reads("a1") == ["all"]
+    assert lab.reads("a2") == ["all", "all", "planned"]
+    # The pool is read before zoning and under the lock. New host groups get their volumes in the same call.
+    assert len(lab.reads("a2", "hv_storagepool_facts")) == 2
+    assert len([c for c in state["calls"] if c[0] == "hv_hg"]) == 6
     lab.change(lambda s: s.update(calls=[]))
     ok(lab.run("apply", CLUSTER, vsso_approved=True))
     again = lab.read()
@@ -531,14 +534,16 @@ def test_vsm_changed_since_the_plan(vsm_planned, address, change, message):
 
 @pytest.mark.parametrize("read, what, message", [
     (2, "virtual", "virtual LDEV ID 0x2002 is now used by ARRAY-B85-2 LDEV 0x2003"), (2, "ldev", "LDEV 0x2002 is now in use as 'new'"),
-    (2, "group", "host group ID 5 on CL1-A is now in use as new")])
+    (2, "group", "host group ID 5 on CL1-A is now in use as new"),
+    (2, "pool", "the pool no longer has room within its limit of 80")])
 def test_change_during_the_run_is_caught_under_the_lock(vsm_planned, read, what, message):
     lab = vsm_planned
 
     def somebody(state):
         new = dict(state["arrays"]["a2"]["ldevs"][str(0x2000)], name="new", virtual_ldev_id=0x2002)
         state["somebody"] = {"address": "a2", "read": read, "ldevs": {"virtual": {str(0x2003): new}, "ldev": {str(0x2002): new}}.get(what), "host_groups": [
-            {"port_id": "CL1-A", "host_group_id": 5, "host_group_name": "new", "resource_group_id": 4, "wwns": [], "lun_paths": []}] if what == "group" else []}
+            {"port_id": "CL1-A", "host_group_id": 5, "host_group_name": "new", "resource_group_id": 4, "wwns": [], "lun_paths": []}] if what == "group" else [],
+            "pool": {"available_volume_capacity_mb": TB} if what == "pool" else {}}
     lab.change(somebody)
     failed(lab.run("apply", CLUSTER, vsso_approved=True), message)
     state = lab.read()
