@@ -1,23 +1,26 @@
 # Reads a VSM on one array: its resource groups and every LDEV in them. Needs vsm, and takes vsm_connection,
 # vsm_new_count (how many free LDEV IDs a request needs) and vsm_ldev_ids (LDEVs to read whatever else is found).
+# vsm_known_groups gives resource groups that were read moments ago, so that they are not read again.
 - name: Read the VSM on this array
   vars:
+    vsm_resource_groups: "{{ vsm_known_groups | default([], true) or vsm_groups.ansible_facts.resource_groups }}"
     vsm_seen: "{{ vsm_ldevs.results | map(attribute='ansible_facts.volumes') | flatten + (vsm_more.ansible_facts | default({})).volumes | default([]) }}"
     vsm_spare: >-
-      {{ vsm_groups.ansible_facts.resource_groups
+      {{ vsm_resource_groups
          | vsso_vsm_spare_ids(vsm, inventory_hostname, vsm_seen, vsm_range.results | map(attribute='ansible_facts.volumes') | flatten,
                               vsm_new_count | default(0) | int) }}
   block:
     - name: Read resource groups
       hitachivantara.vspone_block.vsp.hv_resource_group_facts:
         connection_info: "{{ vsm_connection | default(vsso_connection) }}"
+      when: not vsm_known_groups | default([], true)
       register: vsm_groups
 
     - name: Read the VSM's LDEVs
       hitachivantara.vspone_block.vsp.hv_ldev_facts:
         connection_info: "{{ vsm_connection | default(vsso_connection) }}"
         spec: "{{ item }}"
-      loop: "{{ vsm_groups.ansible_facts.resource_groups | vsso_vsm_reads(vsm) }}"
+      loop: "{{ vsm_resource_groups | vsso_vsm_reads(vsm) }}"
       register: vsm_ldevs
 
     # In a resource group of more than 1000 LDEVs, the read above lists only LDEVs that are in use.
@@ -31,7 +34,7 @@
       vars:
         seen: "{{ vsm_ldevs.results | map(attribute='ansible_facts.volumes') | flatten }}"
         unread: >-
-          {{ vsm_groups.ansible_facts.resource_groups
+          {{ vsm_resource_groups
              | vsso_vsm_unread(vsm, seen, vsm_new_count | default(0) | int, vsm_ldev_ids | default([])) }}
 
     # Only when the VSM has too few free LDEV IDs for the request. Unused ones from the array's range can then be added to it.
@@ -39,7 +42,7 @@
       hitachivantara.vspone_block.vsp.hv_ldev_facts:
         connection_info: "{{ vsm_connection | default(vsso_connection) }}"
         spec: "{{ item }}"
-      loop: "{{ vsm_groups.ansible_facts.resource_groups | vsso_vsm_spare_reads(vsm, inventory_hostname, vsm_seen, vsm_new_count | default(0) | int) }}"
+      loop: "{{ vsm_resource_groups | vsso_vsm_spare_reads(vsm, inventory_hostname, vsm_seen, vsm_new_count | default(0) | int) }}"
       register: vsm_range
 
     - name: Read the first unused ones
@@ -55,5 +58,5 @@
         vsso_vsm_array:
           serial: "{{ vsso_serial | string }}"
           vsm: >-
-            {{ vsm_groups.ansible_facts.resource_groups
+            {{ vsm_resource_groups
                | vsso_vsm_state(vsm, vsm_seen + (vsm_unused.ansible_facts | default({})).volumes | default([]), vsm_spare + vsm_ldev_ids | default([])) }}

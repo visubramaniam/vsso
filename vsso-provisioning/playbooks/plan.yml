@@ -107,6 +107,7 @@
           vars:
             vsm: "{{ request.vsm }}"
             vsm_new_count: "{{ 0 if request.volumes.existing else request.volumes.count }}"
+            vsm_known_groups: "{{ vsso_resource_groups | default([]) }}"
 
         - name: Read servers
           hitachivantara.vspone_block.vsp.hv_vsp_one_server_facts:
