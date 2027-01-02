@@ -91,6 +91,10 @@ read, so it is checked twice: before zoning, and under the lock. New host groups
 2. Apply it. Then check on the host that the disk shows the VSM's serial number, and that every path is active.
 3. Run apply again with the same plan. It should change nothing.
 
+Apply reads back what the array holds, but it cannot see whether a host has logged in to a port. If a path is still missing after a rescan
+while the zone is active and the host group is right, the host may need to log in again. On ESXi, `esxcli storage san fc reset -A vmhbaX` does
+that. It interrupts I/O on that adapter, so do one adapter at a time, and first check that no device depends on that adapter alone.
+
 If creating a host group fails because no host group ID is free, check the meta_resource group too: Hitachi's module wants one free there
 on the same port, even though it uses the one from the VSM.
 

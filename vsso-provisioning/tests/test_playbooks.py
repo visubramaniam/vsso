@@ -574,6 +574,8 @@ def test_vsm_without_free_ids_gets_them(lab):
     ranges = "ARRAY-B85-1 0x1000-0x10FF\nARRAY-B85-2 0x2000-0x2FFF"
     text = ok(lab.run("plan", vsso_vsm="example-vsm", vsso_vsms={}, vsso_paths_per_hba=1, vsso_virtual_ldev_ranges=ranges)).text
     assert "Unused IDs to add to the VSM first: LDEV 0x2001, LDEV 0x2002, host group 1 on CL1-A, host group 1 on CL2-B" in text
+    # The read that finds the VSM by name is used again.
+    assert all(lab.reads(a, "hv_resource_group_facts") == ["all"] for a in ("a1", "a2"))
     lab.change(lambda s: s.update(fail=["add"]))
     failed(lab.run("apply", vsso_approved=True), "No volume or host group was created. LDEV ID 0x2001 is not in example-vsm; LDEV ID 0x2002 is not in example-vsm")
     half = lab.read()["arrays"]["a2"]
