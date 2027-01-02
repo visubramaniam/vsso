@@ -7,8 +7,8 @@ The starting cluster is two similar arrays, ARRAY-B85-1 and ARRAY-B85-2, in the 
 addresses in this folder are examples.
 
 **Status:** new volumes for one host, and adding more hosts to them, have worked from start to finish on a real VSP One Block 85 and real
-switches, run from a terminal. In Automation Platform, planning has worked there too. That was without a VSM. Provisioning in a VSM has only run
-against stand-ins, so do the [first VSM run](#first-vsm-run) with a small volume and a test host.
+switches, run from a terminal. New volumes for four hosts in a VSM have worked there too, run from Automation Platform. For a VSM you have not used
+before, do the [first VSM run](#first-vsm-run) with a small volume and a test host.
 
 ## How it works
 
@@ -79,7 +79,10 @@ Whatever is missing is added to the VSM on the chosen array, and the plan lists 
 Apply works with LDEVs and host groups here. The array's own server objects are not used, because they do not support a VSM that was set
 up by hand. New host groups get the host mode and options Hitachi sets by default for the operating system, plus any in `vsso_host_os_options`.
 Apply checks every ID again, and then once more while it holds a lock on the array's resource groups. Others cannot change them during that time,
-usually a minute or two. `vsso_vsm_lock: false` turns the lock off.
+which can be several minutes. `vsso_vsm_lock: false` turns the lock off.
+
+Apply reads the whole VSM twice, because that is slow: before it changes anything, and under the lock. Just before it adds IDs to the VSM, and at
+the end, it reads only the resource groups, the LDEVs in the plan and the host groups on the planned ports.
 
 ### First VSM run
 

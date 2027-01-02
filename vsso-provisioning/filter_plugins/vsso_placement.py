@@ -333,6 +333,17 @@ def vsm_state(vsm, resource_groups, ldevs, others=()):
             "outside": [kept[i] for i in sorted(kept) if i not in inside]}
 
 
+def vsm_refresh(vsm, resource_groups, ldevs, ids, before):
+    """Update what an earlier read kept of a VSM, after reading only its resource groups and the LDEVs in ids.
+
+    An LDEV in ids that the array did not return is left out. What was known of it before must not pass for its present state.
+    """
+    state, read = vsm_state(vsm, resource_groups, ldevs, ids), {int(i) for i in ids}
+    inside = {int(i) for g in _vsm_groups(vsm, resource_groups) for i in g.get("ldevs") or []}
+    kept = [v for v in before["ldevs"] if v["id"] in inside and v["id"] not in read]
+    return dict(state, ldevs=sorted(state["ldevs"] + kept, key=lambda v: v["id"]))
+
+
 def _is_free(ldev):
     """A VSM's own LDEV ID that a new volume can take. One set aside for global-active device has another virtual ID."""
     return bool(ldev["id"]) and not ldev["defined"] and ldev["virtual_id"] in (None, NOT_SET)
@@ -1438,6 +1449,7 @@ class FilterModule(object):
             "vsso_vsm_spare_reads": lambda groups, vsm, name, ldevs, count=0: vsm_spare_reads(vsm, groups, name, ldevs, count),
             "vsso_vsm_spare_ids": lambda groups, vsm, name, ldevs, in_use, count=0: vsm_spare_ids(vsm, groups, name, ldevs, in_use, count),
             "vsso_vsm_state": lambda groups, vsm, ldevs, others=(): vsm_state(vsm, groups, ldevs, others),
+            "vsso_vsm_refresh": lambda groups, vsm, ldevs, ids, before: vsm_refresh(vsm, groups, ldevs, ids, before),
             "vsso_vsm_work": vsm_work,
             "vsso_locked_connection": locked_connection,
             "vsso_wwn_specs": lambda wwns: [{"wwn": w.upper()} for w in wwns],

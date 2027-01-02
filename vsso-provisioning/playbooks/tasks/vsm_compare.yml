@@ -1,9 +1,15 @@
-# Compares the VSM with the plan. vsso_work then says what stops the plan and what is left to do. Takes vsm_connection.
+# Compares the VSM with the plan. vsso_work then says what stops the plan and what is left to do. Takes vsm_connection
+# and vsm_read: full reads every LDEV of the VSM, planned only the LDEVs in the plan, and last uses the last read as it is.
 - name: Read the VSM on the chosen array
   ansible.builtin.include_tasks: vsm_read.yml
+  when: vsm_read == 'full'
   vars:
     vsm: "{{ plan.vsm }}"
     vsm_ldev_ids: "{{ plan.volumes | map(attribute='id') | list }}"
+
+- name: Read the VSM's planned LDEVs again
+  ansible.builtin.include_tasks: vsm_reread.yml
+  when: vsm_read == 'planned'
 
 - name: Read the host groups on the planned ports
   hitachivantara.vspone_block.vsp.hv_hg_facts:

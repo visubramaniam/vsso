@@ -765,6 +765,18 @@ MADE = {0x1000: {"name": "ds001"}, 0x1001: {"name": "ds002"}}
 HOST_GROUPS = [group("CL1-A", 5, "esx-01_90001", [H1], [(0x1000, 0), (0x1001, 1)]), group("CL2-B", 5, "esx-01_90001", [H2], [(0x1000, 0), (0x1001, 1)])]
 
 
+def test_reading_only_the_planned_ldevs():
+    vsm = p.find_vsm("VSM-1", VSMS)
+
+    def ldev(i, **values):
+        return dict({"ldev_id": i, "emulation_type": "OPEN-V-CVS", "virtual_ldev_id": i, "name": "vol%d" % i}, **values)
+    groups = [{"id": 4, "virtual_serial_number": "90001", "ldevs": [1, 2, 3, 4]}]
+    before = p.vsm_state(vsm, groups, [ldev(i) for i in (1, 2, 3, 4)])
+    # LDEV 1 was renamed, 2 is not in the reply, 3 has left the VSM, 4 was not read again and 9 is outside the VSM.
+    now = p.vsm_refresh(vsm, [dict(groups[0], ldevs=[1, 2, 4])], [ldev(1, name="new"), ldev(9)], [1, 2, 9], before)
+    assert [(v["id"], v["name"]) for v in now["ldevs"]] == [(1, "new"), (4, "vol4")] and [v["id"] for v in now["outside"]] == [9]
+
+
 def test_vsm_work_shrinks_to_nothing():
     plan = vsm_build()
     work = p.vsm_work(plan, vsm_arrays(), [])

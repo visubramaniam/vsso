@@ -10,6 +10,8 @@
   block:
     - name: Check again that the IDs are unused
       ansible.builtin.include_tasks: vsm_precheck.yml
+      vars:
+        vsm_read: planned
 
     - name: Add LDEV and host group IDs to the VSM's resource group
       hitachivantara.vspone_block.vsp.hv_resource_group:
@@ -34,8 +36,11 @@
       register: vsm_lock
       no_log: true  # the reply holds a session token
 
+    # Nobody else can change the VSM now, so this is the check that counts. It reads everything.
     - name: Check again under the lock
       ansible.builtin.include_tasks: vsm_precheck.yml
+      vars:
+        vsm_read: full
 
     # The module that adds IDs succeeds even when it leaves some out.
     - name: Check that the VSM has every ID

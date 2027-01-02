@@ -84,6 +84,18 @@ def run(module, name):
             facts(volumes=one[0] if one else "Did not find the volume", comments=[])
         facts(volumes=[dict(v, luns=[]) for v in found], comments=[])
 
+    if name in ("hv_resource_group_facts", "hv_ldev_facts"):
+        with open(path + ".reads", "a") as f:
+            f.write(json.dumps([conn["address"], name, "planned" if spec.get("ldev_ids") else "all"]) + "\n")
+        # Somebody else changes this array just before its resource groups are read for the nth time.
+        other = state.get("somebody") or {}
+        with open(path + ".reads") as f:
+            count = [json.loads(line)[:2] for line in f].count([conn["address"], "hv_resource_group_facts"])
+        if name == "hv_resource_group_facts" and other and [other["address"], other["read"]] == [conn["address"], count]:
+            array["ldevs"].update(other.get("ldevs") or {})
+            array["host_groups"] += other.get("host_groups") or []
+            with open(path, "w") as f:
+                json.dump(state, f)
     if name == "hv_resource_group_facts":
         facts(resource_groups=array.get("resource_groups") or [])
     if name == "hv_ldev_facts":
