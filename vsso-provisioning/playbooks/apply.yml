@@ -98,6 +98,8 @@
 
     - name: Check the array
       ansible.builtin.include_tasks: "tasks/{{ 'vsm_precheck' if plan.vsm else 'precheck_array' }}.yml"
+      vars:
+        vsm_read: last  # the play above has just read it
 
 - name: Check that the switches are ready
   hosts: vsso_target_switches
@@ -130,3 +132,5 @@
       ansible.builtin.include_tasks: "tasks/{{ 'vsm_provision' if plan.vsm else 'provision' }}.yml"
     - name: Read everything back
       ansible.builtin.include_tasks: "tasks/{{ 'vsm_verify' if plan.vsm else 'verify' }}.yml"
+      vars:
+        vsm_read: planned

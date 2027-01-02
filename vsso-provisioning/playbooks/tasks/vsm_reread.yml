@@ -1,0 +1,22 @@
+---
+# Reads only what this run depends on and may change: the resource groups and the planned LDEVs. The rest stays as the last full read
+# left it. Takes vsm_connection.
+- name: Read resource groups again
+  hitachivantara.vspone_block.vsp.hv_resource_group_facts:
+    connection_info: "{{ vsm_connection | default(vsso_connection) }}"
+  register: vsm_groups
+
+- name: Read the planned LDEVs again
+  hitachivantara.vspone_block.vsp.hv_ldev_facts:
+    connection_info: "{{ vsm_connection | default(vsso_connection) }}"
+    spec:
+      ldev_ids: "{{ plan.volumes | map(attribute='id') | list }}"
+  register: vsm_ldevs
+
+- name: Update what is known of the VSM
+  ansible.builtin.set_fact:
+    vsso_vsm_array:
+      serial: "{{ vsso_serial | string }}"
+      vsm: >-
+        {{ vsm_groups.ansible_facts.resource_groups
+           | vsso_vsm_refresh(plan.vsm, vsm_ldevs.ansible_facts.volumes, plan.volumes | map(attribute='id') | list, vsso_vsm_array.vsm) }}
